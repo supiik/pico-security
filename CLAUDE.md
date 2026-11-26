@@ -1,0 +1,13 @@
+# pico-security – pokyny pre Claude
+
+Zdrojový balík `@supiik/pico-security`: bezpečnostné jadro aquaria a admin aplikácií. Bez závislostí (beží v prehliadači aj v Lambde).
+Popis exportov v README.md. Komentáre po slovensky. UI je v `@supiik/pico-ui` – sem nepatrí.
+
+- **Git commity po anglicky** (conventional commits). **Kľúče a heslá nikdy do gitu.**
+- **Bezpečnosť je dôvod existencie:** `oidc.ts` (authorization code + PKCE bez tajomstva), `apps.ts` (`canOpen`) a `auth.ts`
+  (skupiny → akcie, pri chybe vždy zamietnuť) sú jediná verzia pravidiel prístupu pre všetky aplikácie aj pre-token Lambdu aquaria.
+  Neoslabuj ich; každá zmena s testom. Žiadne závislosti bez vážneho dôvodu (zmenšujú plochu útoku).
+- **`contract.ts`** je kontrakt aquaria s admin aplikáciami (`/customers`, `/stats`, `/provision`) – polia len pridávaj.
+- Zmena pravidiel alebo kontraktu musí prejsť do všetkých aplikácií naraz.
+- Verzie: zmena → `version` v package.json → tag `vX.Y.Z` → aplikácie si zvýšia verziu. Bez buildu – balík je zdrojový.
+- Pred commitom `npm test` a `npm run typecheck`.
