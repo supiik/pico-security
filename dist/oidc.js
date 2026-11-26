@@ -1,0 +1,152 @@
+// Prihlásenie operátora cez prihlasovaciu stránku Cognita (managed login): OAuth 2.0 authorization code + PKCE.
+// Spoločné pre aquarium a všetky admin aplikácie (jediná verzia v balíku @supiik/admin-kit).
+//
+// - Tokeny sú len v sessionStorage tejto karty; SSO medzi aplikáciami drží cookie prihlasovacej stránky Cognita.
+// - Bez tajomstva v prehliadači: klient poolu nemá client secret, kód chráni PKCE (RFC 7636) a `state`.
+// - Odhlásenie zruší aj SSO reláciu, teda odhlási zo všetkých admin aplikácií v tomto prehliadači.
+export class OidcError extends Error {
+}
+const SESSION_KEY = 'operator-session';
+const PENDING_KEY = 'operator-login';
+export function base64url(bytes) {
+    let s = '';
+    for (const b of bytes)
+        s += String.fromCharCode(b);
+    return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+/** obsah JWT bez overenia podpisu – overuje ho API Gateway; tu len na zobrazenie e-mailu a skupín */
+export function decodeJwt(token) {
+    const part = token.split('.')[1];
+    if (!part)
+        throw new OidcError('Neplatný token.');
+    const b64 = part.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(part.length / 4) * 4, '=');
+    const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    return JSON.parse(new TextDecoder().decode(bytes));
+}
+export function groupsOf(claims) {
+    const g = claims['cognito:groups'];
+    return Array.isArray(g) ? g.filter((x) => typeof x === 'string') : [];
+}
+export function makeOidc(cfg, deps = {}) {
+    const fetchFn = deps.fetchFn ?? ((...a) => fetch(...a));
+    const storage = deps.storage === undefined ? (globalThis.sessionStorage ?? null) : deps.storage;
+    const random = deps.random ?? ((n) => crypto.getRandomValues(new Uint8Array(n)));
+    const sha256 = deps.sha256 ?? ((d) => crypto.subtle.digest('SHA-256', d));
+    const now = deps.now ?? (() => Date.now());
+    const navigate = deps.navigate ?? ((url) => globalThis.location.assign(url));
+    const scopes = cfg.scopes ?? ['openid', 'email', 'profile'];
+    const domain = cfg.domain.replace(/\/+$/, '');
+    const read = (key) => {
+        try {
+            return JSON.parse(storage?.getItem(key) || 'null');
+        }
+        catch {
+            return null;
+        }
+    };
+    const write = (key, value) => {
+        try {
+            if (value == null)
+                storage?.removeItem(key);
+            else
+                storage?.setItem(key, JSON.stringify(value));
+        }
+        catch { /* plné alebo zakázané úložisko – prihlásenie platí len do obnovenia stránky */ }
+    };
+    function toSession(t, previousRefresh = '') {
+        const claims = decodeJwt(t.id_token);
+        return {
+            idToken: t.id_token,
+            accessToken: t.access_token,
+            refreshToken: t.refresh_token || previousRefresh,
+            expiresAt: now() + t.expires_in * 1000,
+            email: typeof claims.email === 'string' ? claims.email : '',
+            groups: groupsOf(claims),
+        };
+    }
+    async function token(body) {
+        const r = await fetchFn(`${domain}/oauth2/token`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({ client_id: cfg.clientId, ...body }).toString(),
+        });
+        const data = (await r.json().catch(() => ({})));
+        if (!r.ok || !data.id_token || !data.access_token || !data.expires_in) {
+            throw new OidcError(data.error === 'invalid_grant' ? 'Prihlásenie vypršalo, prihlás sa znova.' : 'Prihlásenie zlyhalo.');
+        }
+        return data;
+    }
+    return {
+        /** presmeruje na prihlasovaciu stránku; `returnTo` = časť adresy za # na návrat po prihlásení */
+        async login(returnTo = '') {
+            const verifier = base64url(random(48));
+            const state = base64url(random(16));
+            write(PENDING_KEY, { verifier, state, returnTo });
+            const challenge = base64url(new Uint8Array(await sha256(new TextEncoder().encode(verifier))));
+            const q = new URLSearchParams({
+                response_type: 'code',
+                client_id: cfg.clientId,
+                redirect_uri: cfg.redirectUri,
+                scope: scopes.join(' '),
+                state,
+                code_challenge: challenge,
+                code_challenge_method: 'S256',
+            });
+            navigate(`${domain}/oauth2/authorize?${q}`);
+        },
+        /** po návrate z prihlasovacej stránky vymení kód za tokeny; null = v adrese nie je kód ani chyba */
+        async handleCallback(url) {
+            const u = new URL(url);
+            const error = u.searchParams.get('error');
+            const code = u.searchParams.get('code');
+            if (!error && !code)
+                return null;
+            const pending = read(PENDING_KEY);
+            write(PENDING_KEY, null);
+            if (error) {
+                const detail = u.searchParams.get('error_description');
+                throw new OidcError(detail ? `Prihlásenie zlyhalo: ${detail}` : 'Prihlásenie zlyhalo.');
+            }
+            if (!pending || pending.state !== u.searchParams.get('state')) {
+                throw new OidcError('Prihlásenie sa nedá overiť (iná karta alebo staré okno). Skús to znova.');
+            }
+            const session = toSession(await token({
+                grant_type: 'authorization_code',
+                code: code,
+                redirect_uri: cfg.redirectUri,
+                code_verifier: pending.verifier,
+            }));
+            write(SESSION_KEY, session);
+            return { session, returnTo: pending.returnTo };
+        },
+        current() {
+            return read(SESSION_KEY);
+        },
+        /** platný ID token, podľa potreby obnovený; null = treba sa prihlásiť (aj keď operátorovi zobrali skupinu) */
+        async idToken() {
+            const s = read(SESSION_KEY);
+            if (!s)
+                return null;
+            if (s.expiresAt - 60_000 > now())
+                return s.idToken;
+            if (!s.refreshToken) {
+                write(SESSION_KEY, null);
+                return null;
+            }
+            try {
+                const fresh = toSession(await token({ grant_type: 'refresh_token', refresh_token: s.refreshToken }), s.refreshToken);
+                write(SESSION_KEY, fresh);
+                return fresh.idToken;
+            }
+            catch {
+                write(SESSION_KEY, null);
+                return null;
+            }
+        },
+        /** odhlásenie z tejto karty aj z SSO relácie (všetky admin aplikácie v prehliadači) */
+        logout() {
+            write(SESSION_KEY, null);
+            navigate(`${domain}/logout?${new URLSearchParams({ client_id: cfg.clientId, logout_uri: cfg.redirectUri })}`);
+        },
+    };
+}

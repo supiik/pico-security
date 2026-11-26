@@ -6,16 +6,30 @@
   "private": true,
   "type": "module",
   "files": [
-    "src"
+    "src",
+    "dist"
   ],
   "exports": {
-    "./oidc": "./src/oidc.ts",
-    "./apps": "./src/apps.ts",
-    "./auth": "./src/auth.ts",
-    "./contract": "./src/contract.ts"
+    "./oidc": {
+      "types": "./src/oidc.ts",
+      "default": "./dist/oidc.js"
+    },
+    "./apps": {
+      "types": "./src/apps.ts",
+      "default": "./dist/apps.js"
+    },
+    "./auth": {
+      "types": "./src/auth.ts",
+      "default": "./dist/auth.js"
+    },
+    "./contract": {
+      "types": "./src/contract.ts",
+      "default": "./dist/contract.js"
+    }
   },
   "scripts": {
-    "test": "vitest run",
+    "build": "tsc -p tsconfig.build.json",
+    "test": "npm run build && vitest run",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "devDependencies": {

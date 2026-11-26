@@ -9,5 +9,7 @@ Popis exportov v README.md. Komentáre po slovensky. UI je v `@supiik/pico-ui` �
   Neoslabuj ich; každá zmena s testom. Žiadne závislosti bez vážneho dôvodu (zmenšujú plochu útoku).
 - **`contract.ts`** je kontrakt aquaria s admin aplikáciami (`/customers`, `/stats`, `/provision`) – polia len pridávaj.
 - Zmena pravidiel alebo kontraktu musí prejsť do všetkých aplikácií naraz.
-- Verzie: zmena → `version` v package.json → tag `vX.Y.Z` → aplikácie si zvýšia verziu. Bez buildu – balík je zdrojový.
+- `dist/` (JS z `src/`, `npm run build`, spúšťa ho aj `npm test`) je v gite zámerne: Node nespúšťa TypeScript z `node_modules`
+  (syntéza CDK, skripty). Commituj `src/` a `dist/` spolu.
+- Verzie: zmena → `version` v package.json → commit → aplikácie si zmenia commit v závislosti `git+https://github.com/supiik/pico-security.git#<commit>`.
 - Pred commitom `npm test` a `npm run typecheck`.

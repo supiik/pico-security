@@ -13,10 +13,10 @@ aj backend (Lambda, Node 22). UI je v `@supiik/pico-ui`.
 ## Použitie
 
 ```bash
-npm i github:supiik/pico-security#v0.1.0
+npm i git+https://github.com/supiik/pico-security.git#<commit>
 ```
 
 ## Zmeny
 
-Zmena → test (`npm test`, `npm run typecheck`) → nová verzia v `package.json` → tag `vX.Y.Z` → v aplikáciách
-`npm i github:supiik/pico-security#vX.Y.Z`. Zmena kontraktu alebo pravidiel prístupu musí prejsť do všetkých aplikácií naraz.
+Zmena → test (`npm test`, `npm run typecheck`) → nová verzia v `package.json` → commit (s `dist/`) → v aplikáciách
+`npm i git+https://github.com/supiik/pico-security.git#<commit>`. Zmena kontraktu alebo pravidiel prístupu musí prejsť do všetkých aplikácií naraz.
