@@ -22,9 +22,9 @@ export function parseGroups(raw) {
     }
     return s.split(/[\s,]+/).filter(Boolean);
 }
-/** operátor z overeného tokenu; null = chýbajú nároky (nemalo by nastať, API Gateway to nepustí) */
+/** operátor z overeného tokenu; null = chýbajú nároky (nemalo by nastať, API Gateway to nepustí) → 401 */
 export function operatorFrom(event) {
-    const c = event.requestContext.authorizer?.jwt?.claims;
+    const c = event.requestContext?.authorizer?.jwt?.claims;
     if (!c)
         return null;
     const sub = typeof c.sub === 'string' ? c.sub : '';

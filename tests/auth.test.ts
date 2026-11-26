@@ -40,3 +40,10 @@ describe('operatorFrom', () => {
     expect(operatorFrom({ requestContext: { http: { method: 'GET' } }, rawPath: '/' })).toBeNull()
   })
 })
+
+describe('udalosť bez requestContext', () => {
+  it('bez nárokov nie je operátor (401), nespadne', () => {
+    expect(operatorFrom({})).toBeNull()
+    expect(operatorFrom({ requestContext: {} })).toBeNull()
+  })
+})

@@ -2,6 +2,8 @@
 // audience = klient tejto aplikácie); Lambda len prečíta nároky a rozhodne o konkrétnej akcii.
 import type { Action, HttpEvent, Operator } from './contract.ts'
 
+export type { Action, Operator }
+
 export const SUPERADMIN = 'superadmin'
 const ALL: Action[] = ['read', 'write', 'export', 'customers']
 
@@ -25,9 +27,15 @@ export function parseGroups(raw: string | string[] | undefined): string[] {
   return s.split(/[\s,]+/).filter(Boolean)
 }
 
-/** operátor z overeného tokenu; null = chýbajú nároky (nemalo by nastať, API Gateway to nepustí) */
-export function operatorFrom(event: HttpEvent): Operator | null {
-  const c = event.requestContext.authorizer?.jwt?.claims
+/** časť udalosti s nárokmi – stačí aj zjednodušený typ udalosti produktu */
+export interface ClaimsEvent {
+  requestContext?: { authorizer?: HttpEvent['requestContext']['authorizer']; [k: string]: unknown }
+  [k: string]: unknown
+}
+
+/** operátor z overeného tokenu; null = chýbajú nároky (nemalo by nastať, API Gateway to nepustí) → 401 */
+export function operatorFrom(event: ClaimsEvent): Operator | null {
+  const c = event.requestContext?.authorizer?.jwt?.claims
   if (!c) return null
   const sub = typeof c.sub === 'string' ? c.sub : ''
   const email = typeof c.email === 'string' ? c.email : ''
