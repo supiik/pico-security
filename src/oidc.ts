@@ -1,5 +1,5 @@
 // Prihlásenie operátora cez prihlasovaciu stránku Cognita (managed login): OAuth 2.0 authorization code + PKCE.
-// Spoločné pre aquarium a všetky admin aplikácie (jediná verzia v balíku @supiik/admin-kit).
+// Spoločné pre aquarium a všetky admin aplikácie (jediná verzia v balíku @supiik/pico-security).
 //
 // - Tokeny sú len v sessionStorage tejto karty; SSO medzi aplikáciami drží cookie prihlasovacej stránky Cognita.
 // - Bez tajomstva v prehliadači: klient poolu nemá client secret, kód chráni PKCE (RFC 7636) a `state`.
