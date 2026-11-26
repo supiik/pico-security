@@ -37,7 +37,7 @@ describe('operatorFrom', () => {
     expect(operatorFrom(e)).toEqual({ sub: 's1', email: 'a@b.sk', groups: ['sharpn'] })
   })
   it('bez nárokov null', () => {
-    expect(operatorFrom({ requestContext: { http: { method: 'GET' } }, rawPath: '/' })).toBeNull()
+    expect(operatorFrom({ requestContext: { http: { method: 'GET' } }, rawPath: '/' } as HttpEvent)).toBeNull()
   })
 })
 

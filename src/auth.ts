@@ -29,8 +29,7 @@ export function parseGroups(raw: string | string[] | undefined): string[] {
 
 /** časť udalosti s nárokmi – stačí aj zjednodušený typ udalosti produktu */
 export interface ClaimsEvent {
-  requestContext?: { authorizer?: HttpEvent['requestContext']['authorizer']; [k: string]: unknown }
-  [k: string]: unknown
+  requestContext?: { authorizer?: HttpEvent['requestContext']['authorizer'] }
 }
 
 /** operátor z overeného tokenu; null = chýbajú nároky (nemalo by nastať, API Gateway to nepustí) → 401 */
