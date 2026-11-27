@@ -84,6 +84,8 @@ export interface MockRequest {
   body: unknown
   /** nároky z tokenu v hlavičke Authorization (null = bez tokenu) */
   claims: Record<string, unknown> | null
+  /** hlavičky požiadavky (napr. vlastný token zariadenia) */
+  headers?: Headers
 }
 export interface MockResponse { status: number; body: unknown }
 export type MockHandler = (req: MockRequest) => MockResponse | null | Promise<MockResponse | null>
@@ -110,7 +112,7 @@ export function installMockFetch(routes: Record<string, MockHandler>, opts: { de
     await new Promise((r) => setTimeout(r, delay))
     let res: MockResponse | null
     try {
-      res = await handler({ method: (init?.method ?? req?.method ?? 'GET').toUpperCase(), path: url.pathname, query: url.searchParams, body, claims })
+      res = await handler({ method: (init?.method ?? req?.method ?? 'GET').toUpperCase(), path: url.pathname, query: url.searchParams, body, claims, headers })
     } catch (e) {
       console.error(`[${MOCK_MARKER}]`, e)
       res = { status: 500, body: { error: 'Chyba ukážkového servera' } }

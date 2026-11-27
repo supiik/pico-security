@@ -106,7 +106,7 @@ export function installMockFetch(routes, opts = {}) {
         await new Promise((r) => setTimeout(r, delay));
         let res;
         try {
-            res = await handler({ method: (init?.method ?? req?.method ?? 'GET').toUpperCase(), path: url.pathname, query: url.searchParams, body, claims });
+            res = await handler({ method: (init?.method ?? req?.method ?? 'GET').toUpperCase(), path: url.pathname, query: url.searchParams, body, claims, headers });
         }
         catch (e) {
             console.error(`[${MOCK_MARKER}]`, e);
