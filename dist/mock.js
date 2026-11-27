@@ -155,3 +155,63 @@ export function adminMockRoles(product) {
         { id: 'none', label: 'Bez prístupu', email: 'novy@aquarium.example', groups: [] },
     ];
 }
+/**
+ * DynamoDB Document Client v pamäti (len ukážkové dáta): `send(new GetCommand/PutCommand/QueryCommand/ScanCommand/
+ * DeleteCommand)` z @aws-sdk/lib-dynamodb rozpozná podľa názvu triedy. Podmienky a kľúčové výrazy len v jednoduchom tvare,
+ * aký používa náš kód: `a = :v`, `attribute_exists(a)`, `attribute_not_exists(a)` spojené cez AND (aj s #mená).
+ * `keys(table)` = kľúčové atribúty tabuľky (predvolene pk + sk).
+ */
+export function memoryDocumentClient(keys = () => ['pk', 'sk']) {
+    const tables = new Map();
+    const table = (name) => tables.get(name) ?? tables.set(name, new Map()).get(name);
+    const id = (name, item) => keys(name).map((k) => String(item[k])).join('\u0000');
+    const clone = (x) => structuredClone(x);
+    function test(expr, item, i) {
+        if (!expr)
+            return true;
+        const name = (n) => i.ExpressionAttributeNames?.[n] ?? n;
+        return expr.split(/\s+AND\s+/i).every((part) => {
+            const p = part.trim();
+            let m = p.match(/^attribute_(not_)?exists\(\s*([#\w]+)\s*\)$/);
+            if (m)
+                return (item !== undefined && item[name(m[2])] !== undefined) !== !!m[1];
+            m = p.match(/^([#\w]+)\s*=\s*(:\w+)$/);
+            if (m)
+                return item !== undefined && item[name(m[1])] === i.ExpressionAttributeValues?.[m[2]];
+            throw new Error(`memoryDocumentClient: nepodporovaný výraz ${p}`);
+        });
+    }
+    const fail = () => Object.assign(new Error('The conditional request failed'), { name: 'ConditionalCheckFailedException' });
+    return {
+        async send(cmd) {
+            const i = cmd.input;
+            const t = table(i.TableName);
+            switch (cmd.constructor.name) {
+                case 'GetCommand': {
+                    const item = t.get(id(i.TableName, i.Key ?? {}));
+                    return item ? { Item: clone(item) } : {};
+                }
+                case 'PutCommand': {
+                    const item = i.Item ?? {};
+                    if (!test(i.ConditionExpression, t.get(id(i.TableName, item)), i))
+                        throw fail();
+                    t.set(id(i.TableName, item), clone(item));
+                    return {};
+                }
+                case 'DeleteCommand': {
+                    const k = id(i.TableName, i.Key ?? {});
+                    if (!test(i.ConditionExpression, t.get(k), i))
+                        throw fail();
+                    t.delete(k);
+                    return {};
+                }
+                case 'QueryCommand':
+                    return { Items: [...t.values()].filter((it) => test(i.KeyConditionExpression, it, i)).map(clone) };
+                case 'ScanCommand':
+                    return { Items: [...t.values()].map(clone) };
+                default:
+                    throw new Error(`memoryDocumentClient: nepodporovaný príkaz ${cmd.constructor.name}`);
+            }
+        },
+    };
+}

@@ -45,3 +45,18 @@ describe('lambdaRoute', () => {
     expect(await h({ method: 'GET', path: '/x', query: new URLSearchParams(), body: null, claims: null })).toMatchObject({ status: 401 })
   })
 })
+
+describe('memoryDocumentClient', () => {
+  class PutCommand { constructor(public input: object) {} }
+  class GetCommand { constructor(public input: object) {} }
+  class QueryCommand { constructor(public input: object) {} }
+  it('Put s podmienkou verzie, Get, Query cez index', async () => {
+    const { memoryDocumentClient } = await import('../src/mock.ts')
+    const db = memoryDocumentClient((t) => (t === 'orgs' ? ['id'] : ['pk', 'sk']))
+    await db.send(new PutCommand({ TableName: 'orgs', Item: { id: 1n, slug: 'a', version: 1 }, ConditionExpression: 'attribute_not_exists(id)' }) as never)
+    await expect(db.send(new PutCommand({ TableName: 'orgs', Item: { id: 1n, slug: 'b' }, ConditionExpression: 'attribute_not_exists(id)' }) as never)).rejects.toMatchObject({ name: 'ConditionalCheckFailedException' })
+    await db.send(new PutCommand({ TableName: 'orgs', Item: { id: 1n, slug: 'c', version: 2 }, ConditionExpression: '#v = :e', ExpressionAttributeNames: { '#v': 'version' }, ExpressionAttributeValues: { ':e': 1 } }) as never)
+    expect(await db.send(new GetCommand({ TableName: 'orgs', Key: { id: 1n } }) as never)).toEqual({ Item: { id: 1n, slug: 'c', version: 2 } })
+    expect(await db.send(new QueryCommand({ TableName: 'orgs', IndexName: 'bySlug', KeyConditionExpression: 'slug = :s', ExpressionAttributeValues: { ':s': 'c' } }) as never)).toMatchObject({ Items: [{ id: 1n }] })
+  })
+})
