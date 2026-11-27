@@ -9,6 +9,7 @@ aj backend (Lambda, Node 22). UI je v `@supiik/pico-ui`.
 | `@supiik/pico-security/apps` | register aplikácií z aquaria, `canOpen` (kto kam smie), `switchable` (prepínač) |
 | `@supiik/pico-security/auth` | backend (Lambda): operátor z tokenu, skupiny, `actionsOf`/`can` |
 | `@supiik/pico-security/contract` | kontrakt s rozcestníkom: `CustomerSummary`, `ProductStats`, `ProvisionInput/Result`, `Action`, `Operator` |
+| `@supiik/pico-security/mock` | **len lokálny vývoj** (`npm run dev:mock`): `makeMockOidc` (prihlásenie bez prihlasovacej stránky, ukážkové účty a `setMockRole`), `installMockFetch` (odpovede na `https://*.mock` z funkcií v prehliadači), nepodpísaný `mockToken`. Aplikácia ho zapína len pri `VITE_MOCK`; produkčný build ho vynechá (`sideEffects: false`) a aplikácia to overuje testom (v `dist/` nesmie byť „pico-mock“). |
 
 ## Použitie
 
