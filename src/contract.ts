@@ -50,9 +50,12 @@ export interface CustomerSummary {
   email: string
   /** napr. „rodinná licencia“, „škola“ */
   plan: string
-  status: 'active' | 'expired' | 'trial' | 'none'
+  /** suspended = zablokované z CRM (POST /suspend) – prednosť pred ostatnými stavmi */
+  status: 'active' | 'expired' | 'trial' | 'none' | 'suspended'
   /** RRRR-MM-DD */
   validUntil?: string
+  /** kedy bol záznam zablokovaný (ISO 8601) – len pri status 'suspended' */
+  suspendedAt?: string
   /** cesta v tejto admin aplikácii (za #), rozcestník ju doplní na celú adresu */
   path: string
 }
@@ -74,6 +77,36 @@ export interface ProvisionInput {
 export interface ProvisionResult {
   customer: CustomerSummary
   warning?: string
+}
+
+/**
+ * zablokovanie (POST /suspend) a odblokovanie (POST /resume) zákazníka v produkte z CRM rozcestníka – len superadmin.
+ * `refs` = id záznamov v produkte (CustomerSummary.id, odkazy v CRM). Produkt zablokovanie kontroluje pri každej
+ * požiadavke (platí do sekúnd); dáta ostávajú. Dôvod je interný – do histórie zásahov, zákazníkovi sa neukazuje.
+ */
+export interface SuspendInput {
+  customerId: string
+  refs: string[]
+  /** povinný pri /suspend */
+  reason?: string
+}
+
+/** výsledok: ktoré záznamy sa zmenili (už zablokované/odblokované sa počítajú ako zmenené – operácia je idempotentná) */
+export interface SuspendResult {
+  changed: string[]
+  notFound: string[]
+}
+
+/** kontrola vstupu /suspend a /resume (rovnaká vo všetkých admin aplikáciách); vráti chybu po slovensky alebo vstup */
+export function parseSuspendInput(body: unknown, suspend: boolean): SuspendInput | string {
+  const b = (body ?? {}) as Partial<SuspendInput>
+  if (typeof b.customerId !== 'string' || !/^C-\d{4,}$/.test(b.customerId)) return 'Chýba číslo zákazníka (C-0001).'
+  if (!Array.isArray(b.refs) || !b.refs.length || b.refs.length > 50 || !b.refs.every((r) => typeof r === 'string' && r.length <= 100)) {
+    return 'Chýbajú záznamy na zablokovanie (refs).'
+  }
+  const reason = typeof b.reason === 'string' ? b.reason.trim().slice(0, 500) : ''
+  if (suspend && !reason) return 'Chýba dôvod zablokovania.'
+  return { customerId: b.customerId, refs: [...new Set(b.refs)], ...(reason ? { reason } : {}) }
 }
 
 /** počty zákazníkov produktu pre rozcestník – rovnaký kontrakt vo všetkých admin aplikáciách; len súhrnné čísla */
