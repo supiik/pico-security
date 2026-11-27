@@ -140,3 +140,17 @@ describe('logout', () => {
     expect(navigated[0]).toBe('https://ops.auth.eu-central-1.amazoncognito.com/logout?client_id=cid&logout_uri=https%3A%2F%2Fapp.example%2F')
   })
 })
+
+describe('dve prihlásenia naraz (meno relácie)', () => {
+  it('relácie sa nemiešajú a návrat spracuje len to prihlásenie, ktoré naň čaká', async () => {
+    const storage = memoryStore()
+    const deps = { storage, navigate: () => {}, random: (len: number) => new Uint8Array(len).fill(7) }
+    const customer = makeOidc({ domain: 'https://c.example', clientId: 'c', redirectUri: 'https://app.example/' }, deps)
+    const support = makeOidc({ domain: 'https://o.example', clientId: 'o', redirectUri: 'https://app.example/', name: 'support' }, deps)
+    await support.login('podpora/C-0001')
+    expect(support.hasPendingLogin()).toBe(true)
+    expect(customer.hasPendingLogin()).toBe(false)
+    expect([...storage.m.keys()]).toEqual(['support-login'])
+    expect(() => makeOidc({ domain: 'https://x', clientId: 'x', redirectUri: 'https://x/', name: 'Zlé meno!' })).toThrow()
+  })
+})

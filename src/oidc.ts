@@ -12,6 +12,11 @@ export interface OidcConfig {
   /** adresa aplikácie, kam sa prihlásenie vráti – musí byť v zozname klienta (aquarium, config/apps.ts) */
   redirectUri: string
   scopes?: string[]
+  /**
+   * meno relácie v sessionStorage (predvolené „operator“); aplikácia s dvoma prihláseniami naraz
+   * (terrarium: zákazník + operátor v režime podpory) ich takto oddelí
+   */
+  name?: string
 }
 
 export interface Session {
@@ -49,8 +54,6 @@ interface Pending {
   returnTo: string
 }
 
-const SESSION_KEY = 'operator-session'
-const PENDING_KEY = 'operator-login'
 
 export function base64url(bytes: Uint8Array): string {
   let s = ''
@@ -73,6 +76,10 @@ export function groupsOf(claims: Record<string, unknown>): string[] {
 }
 
 export function makeOidc(cfg: OidcConfig, deps: OidcDeps = {}) {
+  const name = cfg.name ?? 'operator'
+  if (!/^[a-z][a-z0-9-]{0,30}$/.test(name)) throw new OidcError(`Neplatné meno relácie: ${name}`)
+  const SESSION_KEY = `${name}-session`
+  const PENDING_KEY = `${name}-login`
   const fetchFn = deps.fetchFn ?? ((...a: Parameters<typeof fetch>) => fetch(...a))
   const storage = deps.storage === undefined ? (globalThis.sessionStorage ?? null) : deps.storage
   const random = deps.random ?? ((n: number) => crypto.getRandomValues(new Uint8Array(n)))
@@ -138,6 +145,11 @@ export function makeOidc(cfg: OidcConfig, deps: OidcDeps = {}) {
         code_challenge_method: 'S256',
       })
       navigate(`${domain}/oauth2/authorize?${q}`)
+    },
+
+    /** čaká toto prihlásenie na návrat z prihlasovacej stránky? (pri dvoch prihláseniach určí, ktoré spracuje návrat) */
+    hasPendingLogin(): boolean {
+      return read<Pending>(PENDING_KEY) !== null
     },
 
     /** po návrate z prihlasovacej stránky vymení kód za tokeny; null = v adrese nie je kód ani chyba */

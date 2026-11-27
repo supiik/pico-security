@@ -6,8 +6,6 @@
 // - Odhlásenie zruší aj SSO reláciu, teda odhlási zo všetkých admin aplikácií v tomto prehliadači.
 export class OidcError extends Error {
 }
-const SESSION_KEY = 'operator-session';
-const PENDING_KEY = 'operator-login';
 export function base64url(bytes) {
     let s = '';
     for (const b of bytes)
@@ -28,6 +26,11 @@ export function groupsOf(claims) {
     return Array.isArray(g) ? g.filter((x) => typeof x === 'string') : [];
 }
 export function makeOidc(cfg, deps = {}) {
+    const name = cfg.name ?? 'operator';
+    if (!/^[a-z][a-z0-9-]{0,30}$/.test(name))
+        throw new OidcError(`Neplatné meno relácie: ${name}`);
+    const SESSION_KEY = `${name}-session`;
+    const PENDING_KEY = `${name}-login`;
     const fetchFn = deps.fetchFn ?? ((...a) => fetch(...a));
     const storage = deps.storage === undefined ? (globalThis.sessionStorage ?? null) : deps.storage;
     const random = deps.random ?? ((n) => crypto.getRandomValues(new Uint8Array(n)));
@@ -93,6 +96,10 @@ export function makeOidc(cfg, deps = {}) {
                 code_challenge_method: 'S256',
             });
             navigate(`${domain}/oauth2/authorize?${q}`);
+        },
+        /** čaká toto prihlásenie na návrat z prihlasovacej stránky? (pri dvoch prihláseniach určí, ktoré spracuje návrat) */
+        hasPendingLogin() {
+            return read(PENDING_KEY) !== null;
         },
         /** po návrate z prihlasovacej stránky vymení kód za tokeny; null = v adrese nie je kód ani chyba */
         async handleCallback(url) {
