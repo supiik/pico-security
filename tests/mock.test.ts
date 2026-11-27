@@ -34,3 +34,14 @@ describe('ukážkové dáta (mock)', () => {
     expect(net).toHaveBeenCalledTimes(1)
   })
 })
+
+describe('lambdaRoute', () => {
+  it('prevedie požiadavku na udalosť HTTP API a odpoveď späť; bez tokenu 401', async () => {
+    const { lambdaRoute: route } = await import('../src/mock.ts')
+    const h = route(async (e) => ({ statusCode: 200, body: JSON.stringify({ path: e.rawPath, q: e.queryStringParameters, b: e.body, g: e.requestContext.authorizer.jwt.claims['cognito:groups'], m: e.requestContext.http.method }) }))
+    const claims = decodeJwt(mockToken(role))
+    const r = await h({ method: 'PUT', path: '/x', query: new URLSearchParams('a=1'), body: { n: 1 }, claims })
+    expect(r).toEqual({ status: 200, body: { path: '/x', q: { a: '1' }, b: '{"n":1}', g: '[superadmin]', m: 'PUT' } })
+    expect(await h({ method: 'GET', path: '/x', query: new URLSearchParams(), body: null, claims: null })).toMatchObject({ status: 401 })
+  })
+})

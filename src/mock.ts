@@ -123,3 +123,44 @@ export function installMockFetch(routes: Record<string, MockHandler>, opts: { de
 /** skupiny z nárokov ukážkového tokenu */
 export const claimGroups = (c: Record<string, unknown> | null): string[] =>
   Array.isArray(c?.['cognito:groups']) ? (c['cognito:groups'] as unknown[]).filter((x): x is string => typeof x === 'string') : []
+
+/** udalosť API Gateway HTTP API (payload 2.0) tak, ako ju dostane Lambda za JWT autorizátorom */
+export interface MockHttpEvent {
+  rawPath: string
+  queryStringParameters: Record<string, string>
+  body?: string
+  isBase64Encoded: false
+  requestContext: { http: { method: string; path: string }; authorizer: { jwt: { claims: Record<string, string> } } }
+}
+
+/**
+ * Lambda za HTTP API ako ukážkový server: požiadavku prevedie na udalosť (nároky ako z JWT autorizátora –
+ * skupiny ako text „[a b]“, presne ako ich posiela API Gateway) a odpoveď späť. Bez tokenu 401 ako autorizátor.
+ */
+export function lambdaRoute(handler: (e: MockHttpEvent) => Promise<{ statusCode: number; body?: string }>): MockHandler {
+  return async (r) => {
+    if (!r.claims) return { status: 401, body: { message: 'Unauthorized' } }
+    const claims: Record<string, string> = {}
+    for (const [k, v] of Object.entries(r.claims)) claims[k] = Array.isArray(v) ? `[${v.join(' ')}]` : String(v)
+    const res = await handler({
+      rawPath: r.path,
+      queryStringParameters: Object.fromEntries(r.query),
+      ...(r.body === null ? {} : { body: typeof r.body === 'string' ? r.body : JSON.stringify(r.body) }),
+      isBase64Encoded: false,
+      requestContext: { http: { method: r.method, path: r.path }, authorizer: { jwt: { claims } } },
+    })
+    let body: unknown = null
+    try { body = res.body ? JSON.parse(res.body) : null } catch { body = res.body }
+    return { status: res.statusCode, body }
+  }
+}
+
+/** ukážkoví operátori admin aplikácie produktu: superadmin, všetko, len čítanie, bez prístupu */
+export function adminMockRoles(product: string): MockRole[] {
+  return [
+    { id: 'superadmin', label: 'Superadmin', email: 'superadmin@aquarium.example', groups: ['superadmin'] },
+    { id: product, label: `${product} (všetko)`, email: `${product}@aquarium.example`, groups: [product] },
+    { id: `${product}-support`, label: `${product}-support (čítanie)`, email: 'podpora@aquarium.example', groups: [`${product}-support`] },
+    { id: 'none', label: 'Bez prístupu', email: 'novy@aquarium.example', groups: [] },
+  ]
+}

@@ -118,3 +118,40 @@ export function installMockFetch(routes, opts = {}) {
 }
 /** skupiny z nárokov ukážkového tokenu */
 export const claimGroups = (c) => Array.isArray(c?.['cognito:groups']) ? c['cognito:groups'].filter((x) => typeof x === 'string') : [];
+/**
+ * Lambda za HTTP API ako ukážkový server: požiadavku prevedie na udalosť (nároky ako z JWT autorizátora –
+ * skupiny ako text „[a b]“, presne ako ich posiela API Gateway) a odpoveď späť. Bez tokenu 401 ako autorizátor.
+ */
+export function lambdaRoute(handler) {
+    return async (r) => {
+        if (!r.claims)
+            return { status: 401, body: { message: 'Unauthorized' } };
+        const claims = {};
+        for (const [k, v] of Object.entries(r.claims))
+            claims[k] = Array.isArray(v) ? `[${v.join(' ')}]` : String(v);
+        const res = await handler({
+            rawPath: r.path,
+            queryStringParameters: Object.fromEntries(r.query),
+            ...(r.body === null ? {} : { body: typeof r.body === 'string' ? r.body : JSON.stringify(r.body) }),
+            isBase64Encoded: false,
+            requestContext: { http: { method: r.method, path: r.path }, authorizer: { jwt: { claims } } },
+        });
+        let body = null;
+        try {
+            body = res.body ? JSON.parse(res.body) : null;
+        }
+        catch {
+            body = res.body;
+        }
+        return { status: res.statusCode, body };
+    };
+}
+/** ukážkoví operátori admin aplikácie produktu: superadmin, všetko, len čítanie, bez prístupu */
+export function adminMockRoles(product) {
+    return [
+        { id: 'superadmin', label: 'Superadmin', email: 'superadmin@aquarium.example', groups: ['superadmin'] },
+        { id: product, label: `${product} (všetko)`, email: `${product}@aquarium.example`, groups: [product] },
+        { id: `${product}-support`, label: `${product}-support (čítanie)`, email: 'podpora@aquarium.example', groups: [`${product}-support`] },
+        { id: 'none', label: 'Bez prístupu', email: 'novy@aquarium.example', groups: [] },
+    ];
+}
