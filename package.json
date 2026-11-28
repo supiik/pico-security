@@ -1,6 +1,6 @@
 {
   "name": "@supiik/pico-security",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Bezpečnostné jadro aquaria a admin aplikácií: prihlásenie operátora (OIDC + PKCE), pravidlá prístupu k aplikáciám, kontrola skupín v Lambde a kontrakt s rozcestníkom, šifrovanie osobných údajov (KEK/DEK, blind indexy). Bez závislostí.",
   "license": "UNLICENSED",
   "private": true,
@@ -41,6 +41,10 @@
     "./kek": {
       "types": "./src/kek.ts",
       "default": "./dist/kek.js"
+    },
+    "./log": {
+      "types": "./src/log.ts",
+      "default": "./dist/log.js"
     }
   },
   "scripts": {
