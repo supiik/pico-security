@@ -25,3 +25,17 @@ describe('parseExtendInput', () => {
     expect(parseExtendInput({ ...ok, invoice: 'F-1' }, '2026-11-28')).toMatch(/faktúry/)
   })
 })
+
+describe('parseIntakeInput', () => {
+  it('prijme a znormalizuje vstup', async () => {
+    const { parseIntakeInput } = await import('../src/contract.ts')
+    expect(parseIntakeInput({ app: 'labkomil', ref: 'vet-1', path: 'veterinari/1', name: ' Vet1 ', email: 'A@B.sk', phone: '+421 900 000 000' }))
+      .toEqual({ app: 'labkomil', ref: 'vet-1', path: 'veterinari/1', name: 'Vet1', email: 'a@b.sk', phone: '+421 900 000 000' })
+  })
+  it('odmietne zlý vstup', async () => {
+    const { parseIntakeInput } = await import('../src/contract.ts')
+    expect(parseIntakeInput({ app: 'X Y', ref: 'r', path: '', name: 'n', email: 'a@b.sk' })).toBe('Neplatná aplikácia.')
+    expect(parseIntakeInput({ app: 'a', ref: 'r', path: '', name: 'n', email: 'zly' })).toBe('Neplatný e-mail.')
+    expect(parseIntakeInput({ app: 'a', ref: '', path: '', name: 'n', email: 'a@b.sk' })).toContain('ref')
+  })
+})

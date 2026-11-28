@@ -29,3 +29,29 @@ export function parseExtendInput(body, today) {
         return 'Chýba číslo faktúry.';
     return { customerId: b.customerId, refs: [...new Set(b.refs)], until: b.until, invoice: b.invoice };
 }
+/** kontrola vstupu /intake; vráti chybu po slovensky alebo vstup */
+export function parseIntakeInput(body) {
+    const b = (body ?? {});
+    const str = (v, max) => (typeof v === 'string' ? v.trim() : '').slice(0, max);
+    const app = str(b.app, 40);
+    if (!/^[a-z0-9-]{1,40}$/.test(app))
+        return 'Neplatná aplikácia.';
+    const ref = str(b.ref, 100);
+    if (!ref)
+        return 'Chýba záznam v produkte (ref).';
+    const path = str(b.path, 200);
+    if (!/^[A-Za-z0-9/_.-]{0,200}$/.test(path))
+        return 'Neplatná cesta.';
+    const name = str(b.name, 200);
+    if (!name)
+        return 'Chýba názov zákazníka.';
+    const email = str(b.email, 200).toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
+        return 'Neplatný e-mail.';
+    const label = str(b.label, 200);
+    const contactName = str(b.contactName, 200);
+    const phone = str(b.phone, 30);
+    if (phone && !/^\+?[0-9 ()/-]{3,30}$/.test(phone))
+        return 'Neplatný telefón.';
+    return { app, ref, path, name, email, ...(label ? { label } : {}), ...(contactName ? { contactName } : {}), ...(phone ? { phone } : {}) };
+}

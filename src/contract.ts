@@ -141,6 +141,56 @@ export function parseExtendInput(body: unknown, today: string): ExtendInput | st
   return { customerId: b.customerId, refs: [...new Set(b.refs)], until: b.until, invoice: b.invoice }
 }
 
+/**
+ * zápis zákazníka do CRM aquaria z admin aplikácie (POST /intake, podpísané IAM – nie token operátora): keď operátor schváli
+ * samoregistrovaného zákazníka (napr. ambulanciu v Labkomile). Aquarium nájde zákazníka podľa odkazu alebo e-mailu a pripojí
+ * k nemu záznam; inak ho založí. Opakované volanie nič nezmení (idempotentné). `app` musí sedieť s volajúcou rolou.
+ */
+export interface IntakeInput {
+  /** id admin aplikácie (config/apps.ts v aquariu) */
+  app: string
+  /** id záznamu v produkte (CustomerSummary.id) */
+  ref: string
+  /** cesta v admin aplikácii za # (CustomerSummary.path) */
+  path: string
+  /** popis odkazu, napr. „ambulancia Vet1, Trenčín“ */
+  label?: string
+  /** názov zákazníka (firma, ambulancia) */
+  name: string
+  /** kontaktný e-mail */
+  email: string
+  /** kontaktná osoba */
+  contactName?: string
+  phone?: string
+}
+
+/** výsledok: číslo zákazníka v CRM a či vznikol nový */
+export interface IntakeResult {
+  customer: string
+  created: boolean
+}
+
+/** kontrola vstupu /intake; vráti chybu po slovensky alebo vstup */
+export function parseIntakeInput(body: unknown): IntakeInput | string {
+  const b = (body ?? {}) as Record<string, unknown>
+  const str = (v: unknown, max: number) => (typeof v === 'string' ? v.trim() : '').slice(0, max)
+  const app = str(b.app, 40)
+  if (!/^[a-z0-9-]{1,40}$/.test(app)) return 'Neplatná aplikácia.'
+  const ref = str(b.ref, 100)
+  if (!ref) return 'Chýba záznam v produkte (ref).'
+  const path = str(b.path, 200)
+  if (!/^[A-Za-z0-9/_.-]{0,200}$/.test(path)) return 'Neplatná cesta.'
+  const name = str(b.name, 200)
+  if (!name) return 'Chýba názov zákazníka.'
+  const email = str(b.email, 200).toLowerCase()
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return 'Neplatný e-mail.'
+  const label = str(b.label, 200)
+  const contactName = str(b.contactName, 200)
+  const phone = str(b.phone, 30)
+  if (phone && !/^\+?[0-9 ()/-]{3,30}$/.test(phone)) return 'Neplatný telefón.'
+  return { app, ref, path, name, email, ...(label ? { label } : {}), ...(contactName ? { contactName } : {}), ...(phone ? { phone } : {}) }
+}
+
 /** počty zákazníkov produktu pre rozcestník – rovnaký kontrakt vo všetkých admin aplikáciách; len súhrnné čísla */
 export interface ProductStats {
   product: string
