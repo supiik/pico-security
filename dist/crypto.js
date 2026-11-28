@@ -188,7 +188,9 @@ export function makeVault(opts) {
     }
     /** zabudnúť DEK v pamäti (po zmazaní subjektu) */
     const forget = (subject) => { cache.delete(subject); };
-    return { dek: (s, readers) => dek(s, readers).then(() => undefined), encrypt, decrypt, seal, open, blindIndex, forget };
+    /** zabezpečí DEK subjektu (napr. vopred pri zakladaní) */
+    const ensure = async (s, readers) => { await dek(s, readers); };
+    return { dek: ensure, encrypt, decrypt, seal, open, blindIndex, forget };
 }
 function take(o, path) {
     const parts = path.split('.');

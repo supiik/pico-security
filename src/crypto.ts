@@ -219,7 +219,10 @@ export function makeVault(opts: VaultOptions) {
   /** zabudnúť DEK v pamäti (po zmazaní subjektu) */
   const forget = (subject: string) => { cache.delete(subject) }
 
-  return { dek: (s: string, readers?: string[]) => dek(s, readers).then(() => undefined), encrypt, decrypt, seal, open, blindIndex, forget }
+  /** zabezpečí DEK subjektu (napr. vopred pri zakladaní) */
+  const ensure = async (s: string, readers?: string[]): Promise<void> => { await dek(s, readers) }
+
+  return { dek: ensure, encrypt, decrypt, seal, open, blindIndex, forget }
 }
 
 export type Vault = ReturnType<typeof makeVault>
