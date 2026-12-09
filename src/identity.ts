@@ -90,15 +90,19 @@ export interface IdentityPolicy {
   allowedGroups: readonly string[]
   /** require TOTP second factor (firebase.sign_in_second_factor === 'totp'); defaults to true */
   requireMfa?: boolean
-  /** max ID token age from iat in seconds; defaults to MAX_TOKEN_AGE_S (900) */
+  /** max ID token age from iat in seconds; defaults to and may not exceed MAX_TOKEN_AGE_S (900) */
   maxTokenAgeS?: number
-  /** max session lifetime from auth_time in seconds; defaults to MAX_SESSION_S (28800) */
+  /** max session lifetime from auth_time in seconds; defaults to and may not exceed MAX_SESSION_S (28800) */
   maxSessionS?: number
 }
 
 export interface IdentityLoginConfig extends IdentityPolicy {
-  /** optional hook invoked on logout (e.g. backend token revocation); errors are ignored so local sign-out always completes */
-  onLogout?: () => Promise<void> | void
+  /**
+   * optional hook invoked on logout (e.g. backend token revocation); receives the session that was active when logout
+   * started (local state is already cleared, so idToken() returns null by then); errors are ignored so local sign-out
+   * always completes
+   */
+  onLogout?: (session: IdentitySession | null) => Promise<void> | void
 }
 
 export interface IdentityLoginDeps {
@@ -161,8 +165,10 @@ export interface IdentityVerifierOptions extends IdentityPolicy {
 
 export type VerifyIdentity = (token: string) => Promise<Operator | null>
 
-function assertPositiveFinite(value: number, name: string): number {
+/** limits may only be tightened: values above the production maximum would weaken the 15 min / 8 h rules */
+function assertLimit(value: number, max: number, name: string): number {
   if (!Number.isFinite(value) || value <= 0) throw new Error(`Invalid ${name}: must be a positive finite number`)
+  if (value > max) throw new Error(`Invalid ${name}: must not exceed ${max}`)
   return value
 }
 
@@ -173,8 +179,8 @@ function normalizePolicy(policy: IdentityPolicy) {
     tenantId,
     allowedGroups: policy.allowedGroups,
     requireMfa: policy.requireMfa !== false,
-    maxTokenAgeS: assertPositiveFinite(policy.maxTokenAgeS ?? MAX_TOKEN_AGE_S, 'maxTokenAgeS'),
-    maxSessionS: assertPositiveFinite(policy.maxSessionS ?? MAX_SESSION_S, 'maxSessionS'),
+    maxTokenAgeS: assertLimit(policy.maxTokenAgeS ?? MAX_TOKEN_AGE_S, MAX_TOKEN_AGE_S, 'maxTokenAgeS'),
+    maxSessionS: assertLimit(policy.maxSessionS ?? MAX_SESSION_S, MAX_SESSION_S, 'maxSessionS'),
   }
 }
 
@@ -189,6 +195,8 @@ function errorCodeOf(err: unknown): string {
   return typeof code === 'string' ? code : ''
 }
 
+const SAFE_ERROR_CODE_RE = /^[A-Za-z0-9/_.:-]{1,64}$/
+
 const CREDENTIAL_ERROR_CODES = new Set([
   'auth/invalid-credential',
   'auth/user-not-found',
@@ -197,12 +205,23 @@ const CREDENTIAL_ERROR_CODES = new Set([
   'auth/user-disabled',
   // Returning a distinct message for weak passwords on sign-in would confirm that the account and password exist.
   'auth/password-does-not-meet-requirements',
+  'auth/weak-password',
 ])
 
 const TOTP_ERROR_CODES = new Set([
   'auth/invalid-verification-code',
   'auth/missing-verification-code',
   'auth/code-expired',
+])
+
+/** the pending first-factor proof or MFA enrollment is gone/disabled: the TOTP step cannot succeed, sign in again */
+const TOTP_SESSION_EXPIRED_CODES = new Set([
+  'auth/invalid-multi-factor-session',
+  'auth/missing-multi-factor-session',
+  'auth/multi-factor-info-not-found',
+  'auth/missing-multi-factor-info',
+  'auth/user-disabled',
+  'auth/session-expired',
 ])
 
 const RESET_SILENT_CODES = new Set([
@@ -221,7 +240,7 @@ export function mapIdentityError(err: unknown, context: 'credentials' | 'totp' |
   return 'unknown'
 }
 
-/** validates Identity Platform token claims against MFA, tenant, group, iat and auth_time policy */
+/** validates Identity Platform token claims against MFA, tenant, group, iat, exp and auth_time policy */
 export function validateIdentityClaims(
   claims: Record<string, unknown>,
   policy: IdentityPolicy,
@@ -229,13 +248,17 @@ export function validateIdentityClaims(
   opts: { requireExp?: boolean } = {},
 ): ClaimValidationResult {
   const p = normalizePolicy(policy)
+  if (typeof claims !== 'object' || claims === null || Array.isArray(claims)) {
+    return { ok: false, reason: 'invalid_token' }
+  }
   const nowS = nowMs / 1000
 
-  const sub = typeof claims.uid === 'string' && claims.uid
-    ? claims.uid
-    : typeof claims.sub === 'string' && claims.sub
-      ? claims.sub
-      : ''
+  const uidClaim = typeof claims.uid === 'string' ? claims.uid.trim() : ''
+  const subClaim = typeof claims.sub === 'string' ? claims.sub.trim() : ''
+  if (uidClaim && subClaim && uidClaim !== subClaim) {
+    return { ok: false, reason: 'invalid_token' }
+  }
+  const sub = uidClaim || subClaim
   if (!sub) return { ok: false, reason: 'missing_subject' }
 
   const fb = typeof claims.firebase === 'object' && claims.firebase !== null
@@ -269,7 +292,8 @@ export function validateIdentityClaims(
   if (nowS - iat > p.maxTokenAgeS) return { ok: false, reason: 'token_too_old' }
 
   const exp = claims.exp
-  if (opts.requireExp) {
+  const requireExp = opts.requireExp !== false
+  if (requireExp || exp !== undefined) {
     if (typeof exp !== 'number' || !Number.isFinite(exp) || exp <= nowS) {
       return { ok: false, reason: 'token_expired' }
     }
@@ -298,10 +322,18 @@ export function parseIdentitySession(
   policy: IdentityPolicy,
   nowMs: number = Date.now(),
 ): { ok: true; session: IdentitySession } | { ok: false; reason: ClaimRejectionReason } {
+  const parts = idToken.split('.')
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+    return { ok: false, reason: 'invalid_token' }
+  }
   let claims: Record<string, unknown>
   try {
     claims = decodeJwt(idToken)
   } catch {
+    return { ok: false, reason: 'invalid_token' }
+  }
+  // a payload such as `null` or `42` decodes fine but is not a claims object; reject instead of throwing later
+  if (typeof claims !== 'object' || claims === null || Array.isArray(claims)) {
     return { ok: false, reason: 'invalid_token' }
   }
   const res = validateIdentityClaims(claims, policy, nowMs, { requireExp: true })
@@ -340,15 +372,15 @@ export function makeIdentityVerifier(verifier: IdTokenVerifier, opts: IdentityVe
       decoded = await verifier.verifyIdToken(token, true)
     } catch (err) {
       const code = errorCodeOf(err)
-      opts.onReject?.({ reason: code || 'invalid_token' })
+      opts.onReject?.({ reason: SAFE_ERROR_CODE_RE.test(code) ? code : 'invalid_token' })
       return null
     }
     const res = validateIdentityClaims(decoded, policy, now())
     if (!res.ok) {
-      const uid = typeof decoded.uid === 'string' && decoded.uid
-        ? decoded.uid
-        : typeof decoded.sub === 'string' && decoded.sub
-          ? decoded.sub
+      const uid = typeof decoded?.uid === 'string' && decoded.uid.trim()
+        ? decoded.uid.trim()
+        : typeof decoded?.sub === 'string' && decoded.sub.trim()
+          ? decoded.sub.trim()
           : undefined
       opts.onReject?.({ ...(uid ? { uid } : {}), reason: res.reason })
       return null
@@ -422,13 +454,14 @@ export function makeIdentityLogin(cfg: IdentityLoginConfig, driver: IdentityDriv
   }
 
   async function logout(): Promise<void> {
+    const previous = state.session
     opSeq++
     pendingTotp = null
     refreshing = null
     setState({ step: 'credentials', busy: false, error: null, session: null })
     if (cfg.onLogout) {
       try {
-        await cfg.onLogout()
+        await cfg.onLogout(previous)
       } catch { /* best-effort server revocation */ }
     }
     await safeSignOut()
@@ -478,13 +511,18 @@ export function makeIdentityLogin(cfg: IdentityLoginConfig, driver: IdentityDriv
       if (state.busy) return null
       const trimmed = email.trim()
       if (!trimmed || !password) {
-        setState({ error: 'invalidCredentials' })
+        pendingTotp = null
+        setState({ step: 'credentials', error: 'invalidCredentials' })
         return null
       }
+      const hadSession = state.session !== null
       const seq = ++opSeq
       pendingTotp = null
-      setState({ busy: true, error: null })
+      refreshing = null
+      setState({ step: 'credentials', busy: true, error: null, session: null })
       try {
+        if (hadSession) await safeSignOut()
+        if (seq !== opSeq) return null
         const outcome = await driver.signIn(trimmed, password)
         if (seq !== opSeq) {
           if (outcome.kind === 'signedIn') await safeSignOut()
@@ -517,18 +555,18 @@ export function makeIdentityLogin(cfg: IdentityLoginConfig, driver: IdentityDriv
 
     async submitTotp(code: string): Promise<IdentitySession | null> {
       if (state.busy) return null
-      const normalized = code.replace(/\s+/g, '')
-      if (!/^\d{6}$/.test(normalized)) {
-        setState({ error: 'invalidCode' })
-        return null
-      }
       const challenge = pendingTotp
       if (!challenge) {
         setState({ step: 'credentials', error: 'unknown' })
         return null
       }
+      const normalized = code.replace(/\s+/g, '')
+      if (!/^\d{6}$/.test(normalized)) {
+        setState({ step: 'totp', error: 'invalidCode' })
+        return null
+      }
       const seq = ++opSeq
-      setState({ busy: true, error: null })
+      setState({ step: 'totp', busy: true, error: null })
       try {
         const user = await challenge.resolve(normalized)
         if (seq !== opSeq) {
@@ -552,7 +590,7 @@ export function makeIdentityLogin(cfg: IdentityLoginConfig, driver: IdentityDriv
       } catch (err) {
         if (seq !== opSeq) return null
         const codeStr = errorCodeOf(err)
-        if (codeStr === 'auth/session-expired') {
+        if (TOTP_SESSION_EXPIRED_CODES.has(codeStr)) {
           pendingTotp = null
           setState({ step: 'credentials', busy: false, error: 'unknown' })
           return null
@@ -568,7 +606,7 @@ export function makeIdentityLogin(cfg: IdentityLoginConfig, driver: IdentityDriv
       if (!trimmed) return
       const seq = ++opSeq
       pendingTotp = null
-      setState({ busy: true, error: null })
+      setState({ step: 'reset', busy: true, error: null })
       try {
         await driver.sendPasswordReset(trimmed)
         if (seq !== opSeq) return
@@ -610,9 +648,9 @@ export function makeIdentityLogin(cfg: IdentityLoginConfig, driver: IdentityDriv
      */
     async idToken(): Promise<string | null> {
       const s = state.session
+      if (!s) return null
       const user = driver.currentUser()
-      if (!s || !user) return null
-      if (!isSessionWithinLifetime(s)) {
+      if (!user || !isSessionWithinLifetime(s)) {
         await logout()
         return null
       }
@@ -631,8 +669,10 @@ export function makeIdentityLogin(cfg: IdentityLoginConfig, driver: IdentityDriv
             }
             setState({ session: parsed.session })
             return parsed.session.idToken
-          } catch {
-            if (seq === opSeq) await logout()
+          } catch (err) {
+            // Preserve the local session across transient network blips so the next call can retry refresh;
+            // still return null (fail-closed) rather than handing out an unrefreshed >14 min token.
+            if (seq === opSeq && errorCodeOf(err) !== 'auth/network-request-failed') await logout()
             return null
           } finally {
             if (refreshing === current) refreshing = null

@@ -105,5 +105,19 @@ describe('makeFirebaseDriver', () => {
     expect(() =>
       makeFirebaseDriver({ apiKey: 'different-key', authDomain: 'app.example', tenantId: 'Operators-sca79', appName: 'operator' }),
     ).toThrow(/different options/)
+
+    expect(() =>
+      makeFirebaseDriver({
+        apiKey: 'key-1',
+        authDomain: 'app.example',
+        projectId: 'other-project',
+        tenantId: 'Operators-sca79',
+        appName: 'operator',
+      }),
+    ).toThrow(/different options/)
+
+    expect(() =>
+      makeFirebaseDriver({ apiKey: 'key-1', authDomain: 'app.example', tenantId: 'Customers-other', appName: 'operator' }),
+    ).toThrow(/different tenantId/)
   })
 })

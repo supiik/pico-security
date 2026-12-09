@@ -12,7 +12,14 @@ import {
   parseIdentitySession,
   validateIdentityClaims,
 } from '../src/identity.ts'
-import type { IdentityDriver, IdentityPolicy, IdentityUser, SignInOutcome, VerifiedIdTokenClaims } from '../src/identity.ts'
+import type {
+  IdentityDriver,
+  IdentityPolicy,
+  IdentitySession,
+  IdentityUser,
+  SignInOutcome,
+  VerifiedIdTokenClaims,
+} from '../src/identity.ts'
 
 const NOW_MS = 1_700_000_000_000
 const NOW_S = NOW_MS / 1000
@@ -56,6 +63,7 @@ describe('mapIdentityError', () => {
       'auth/invalid-email',
       'auth/user-disabled',
       'auth/password-does-not-meet-requirements',
+      'auth/weak-password',
     ]) {
       expect(mapIdentityError({ code, message: 'raw server detail' }, 'credentials')).toBe('invalidCredentials')
     }
@@ -96,6 +104,8 @@ describe('validateIdentityClaims and parseIdentitySession', () => {
 
   it.each([
     ['missing subject', { uid: undefined, sub: '' }, 'missing_subject'],
+    ['whitespace-only subject', { uid: '   ', sub: ' \t ' }, 'missing_subject'],
+    ['mismatched uid and sub', { uid: 'op-1', sub: 'op-2' }, 'invalid_token'],
     ['missing MFA', { firebase: { tenant: TENANT } }, 'no_mfa'],
     ['non-TOTP MFA (SMS/phone)', { firebase: { tenant: TENANT, sign_in_second_factor: 'phone' } }, 'no_mfa'],
     ['wrong tenant', { firebase: { tenant: 'Customers-123', sign_in_second_factor: TOTP_FACTOR } }, 'wrong_tenant'],
@@ -108,20 +118,37 @@ describe('validateIdentityClaims and parseIdentitySession', () => {
     ['missing iat', { iat: undefined }, 'missing_iat'],
     ['future iat beyond skew', { iat: NOW_S + CLOCK_SKEW_S + 1 }, 'future_iat'],
     ['ID token older than 15 min (iat)', { iat: NOW_S - MAX_TOKEN_AGE_S - 1 }, 'token_too_old'],
+    ['missing exp', { exp: undefined }, 'token_expired'],
+    ['expired exp', { exp: NOW_S - 1 }, 'token_expired'],
   ])('rejects: %s', (_label, overrides, expectedReason) => {
     const res = validateIdentityClaims(goodClaims(overrides), basePolicy, NOW_MS)
     expect(res).toEqual({ ok: false, reason: expectedReason })
   })
 
-  it('rejects malformed or expired JWTs on client parseIdentitySession', () => {
+  it('rejects malformed, unsigned, non-object or expired JWTs on client parseIdentitySession', () => {
     expect(parseIdentitySession('not-a-jwt', basePolicy, NOW_MS)).toEqual({ ok: false, reason: 'invalid_token' })
+    expect(parseIdentitySession('only.two', basePolicy, NOW_MS)).toEqual({ ok: false, reason: 'invalid_token' })
+    expect(parseIdentitySession(`h.${Buffer.from(JSON.stringify(goodClaims())).toString('base64url')}.`, basePolicy, NOW_MS)).toEqual({
+      ok: false,
+      reason: 'invalid_token',
+    })
+    for (const nonObject of ['null', '42', '"str"', '[1,2]']) {
+      const tok = `h.${Buffer.from(nonObject).toString('base64url')}.s`
+      expect(parseIdentitySession(tok, basePolicy, NOW_MS)).toEqual({ ok: false, reason: 'invalid_token' })
+    }
+    expect(validateIdentityClaims(null as unknown as Record<string, unknown>, basePolicy, NOW_MS)).toEqual({
+      ok: false,
+      reason: 'invalid_token',
+    })
     expect(parseIdentitySession(jwt(goodClaims({ exp: NOW_S - 1 })), basePolicy, NOW_MS)).toEqual({ ok: false, reason: 'token_expired' })
   })
 
-  it('rejects misconfigured policy (empty tenantId or non-positive limits)', () => {
+  it('rejects misconfigured policy (empty tenantId, non-positive limits, or limits exceeding production maximums)', () => {
     expect(() => validateIdentityClaims(goodClaims(), { tenantId: '  ', allowedGroups: ['aquarium'] }, NOW_MS)).toThrow(/tenantId/)
     expect(() => validateIdentityClaims(goodClaims(), { ...basePolicy, maxTokenAgeS: 0 }, NOW_MS)).toThrow(/maxTokenAgeS/)
     expect(() => validateIdentityClaims(goodClaims(), { ...basePolicy, maxSessionS: -1 }, NOW_MS)).toThrow(/maxSessionS/)
+    expect(() => validateIdentityClaims(goodClaims(), { ...basePolicy, maxTokenAgeS: MAX_TOKEN_AGE_S + 1 }, NOW_MS)).toThrow(/must not exceed/)
+    expect(() => validateIdentityClaims(goodClaims(), { ...basePolicy, maxSessionS: MAX_SESSION_S + 1 }, NOW_MS)).toThrow(/must not exceed/)
   })
 })
 
@@ -165,6 +192,15 @@ describe('makeIdentityVerifier (backend)', () => {
     result = goodClaims({ groups: ['sharpn'] })
     expect(await verify('wrong-app')).toBeNull()
     expect(rejected.at(-1)).toEqual({ uid: 'op-1', reason: 'group_not_allowed' })
+
+    result = goodClaims({ exp: NOW_S - 1 })
+    expect(await verify('expired-exp')).toBeNull()
+    expect(rejected.at(-1)).toEqual({ uid: 'op-1', reason: 'token_expired' })
+
+    result = Object.assign(new Error('Verifier leak'), { code: 'bad code op@example.test' })
+    expect(await verify('unsafe-code')).toBeNull()
+    expect(rejected.at(-1)).toEqual({ reason: 'invalid_token' })
+    expect(JSON.stringify(rejected)).not.toContain('op@example.test')
   })
 })
 
@@ -175,7 +211,7 @@ describe('makeIdentityLogin (frontend controller)', () => {
     signIn?: (email: string, password: string) => Promise<SignInOutcome>
     reset?: (email: string) => Promise<void>
     initialUser?: IdentityUser | null
-    onLogout?: () => Promise<void> | void
+    onLogout?: (session: IdentitySession | null) => Promise<void> | void
   } = {}) {
     let t = opts.nowMs ?? NOW_MS
     let user: IdentityUser | null = opts.initialUser ?? null
@@ -283,24 +319,34 @@ describe('makeIdentityLogin (frontend controller)', () => {
     const session = await s.login.submitTotp('654321')
     expect(session?.sub).toBe('op-1')
 
-    // session-expired returns to credentials
-    const sExp = setup({
-      signIn: async () => ({
-        kind: 'mfaRequired',
-        totp: { resolve: async () => { throw { code: 'auth/session-expired' } } },
-      }),
-    })
-    await sExp.login.submitCredentials('op@example.test', 'secret')
-    expect(await sExp.login.submitTotp('123456')).toBeNull()
-    expect(sExp.login.state()).toMatchObject({ step: 'credentials', error: 'unknown' })
+    // unrecoverable MFA session / account errors return to credentials
+    for (const expiredCode of [
+      'auth/session-expired',
+      'auth/invalid-multi-factor-session',
+      'auth/missing-multi-factor-session',
+      'auth/multi-factor-info-not-found',
+      'auth/user-disabled',
+    ]) {
+      const sExp = setup({
+        signIn: async () => ({
+          kind: 'mfaRequired',
+          totp: { resolve: async () => { throw { code: expiredCode } } },
+        }),
+      })
+      await sExp.login.submitCredentials('op@example.test', 'secret')
+      expect(await sExp.login.submitTotp('123456')).toBeNull()
+      expect(sExp.login.state()).toMatchObject({ step: 'credentials', error: 'unknown' })
+    }
 
-    // back() clears pending TOTP challenge
+    // back() clears pending TOTP challenge (even if an invalid code format is submitted afterwards)
     const sBack = setup({
       signIn: async () => ({ kind: 'mfaRequired', totp: { resolve: async () => sBack.makeUser() } }),
     })
     await sBack.login.submitCredentials('op@example.test', 'secret')
     sBack.login.back()
     expect(sBack.login.state()).toMatchObject({ step: 'credentials', error: null })
+    expect(await sBack.login.submitTotp('12')).toBeNull()
+    expect(sBack.login.state()).toMatchObject({ step: 'credentials', error: 'unknown' })
     expect(await sBack.login.submitTotp('123456')).toBeNull()
     expect(sBack.login.state().error).toBe('unknown')
   })
@@ -406,5 +452,52 @@ describe('makeIdentityLogin (frontend controller)', () => {
     expect(await pending).toBeNull()
     expect(s.login.current()).toBeNull()
     expect(s.signOut).toHaveBeenCalledTimes(2)
+  })
+
+  it('passes the previous session to onLogout after clearing local state so server revocation can use idToken', async () => {
+    let seenInHook: { argToken: string | undefined; currentDuringHook: IdentitySession | null } | null = null
+    const s = setup({
+      initialUser: { getIdToken: vi.fn(async () => jwt(goodClaims({ auth_time: NOW_S, iat: NOW_S, exp: NOW_S + 3600 }))) },
+      onLogout: (prev) => {
+        seenInHook = { argToken: prev?.idToken, currentDuringHook: s.login.current() }
+      },
+    })
+    const active = await s.login.init()
+    expect(active?.idToken).toBeTruthy()
+
+    await s.login.logout()
+    expect(seenInHook).toEqual({ argToken: active?.idToken, currentDuringHook: null })
+  })
+
+  it('preserves session across transient network errors on refresh and signs out if driver loses currentUser', async () => {
+    let offline = true
+    const authTime = NOW_S
+    const getIdToken = vi.fn(async (force?: boolean) => {
+      if (force && offline) throw { code: 'auth/network-request-failed' }
+      const iat = s.nowS()
+      return jwt(goodClaims({ auth_time: authTime, iat, exp: iat + 3600 }))
+    })
+    const onLogout = vi.fn()
+    const s = setup({ initialUser: { getIdToken }, onLogout })
+    await s.login.init()
+
+    // advance to 14 min refresh threshold while offline: idToken() fails closed (null) without destroying session
+    s.advance(MAX_TOKEN_AGE_S * 1000)
+    expect(await s.login.idToken()).toBeNull()
+    expect(s.login.current()?.sub).toBe('op-1')
+    expect(onLogout).not.toHaveBeenCalled()
+    expect(s.signOut).not.toHaveBeenCalled()
+
+    // connectivity returns: next idToken() refreshes and succeeds
+    offline = false
+    const refreshed = await s.login.idToken()
+    expect(refreshed).toBeTruthy()
+
+    // if driver unexpectedly loses currentUser while state.session is active, idToken() heals via logout()
+    s.setUser(null)
+    expect(await s.login.idToken()).toBeNull()
+    expect(s.login.current()).toBeNull()
+    expect(s.login.state().session).toBeNull()
+    expect(onLogout).toHaveBeenCalledTimes(1)
   })
 })

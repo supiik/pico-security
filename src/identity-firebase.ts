@@ -38,7 +38,11 @@ const APP_NAME_RE = /^[a-z][a-z0-9-]{0,30}$/
 function getOrCreateApp(cfg: FirebaseIdentityConfig, appName: string): { app: FirebaseApp; created: boolean } {
   const existing = getApps().find((a) => a.name === appName)
   if (existing) {
-    if (existing.options.apiKey !== cfg.apiKey || existing.options.authDomain !== cfg.authDomain) {
+    if (
+      existing.options.apiKey !== cfg.apiKey
+      || existing.options.authDomain !== cfg.authDomain
+      || (existing.options.projectId ?? undefined) !== cfg.projectId
+    ) {
       throw new Error(`FirebaseIdentityConfig: appName "${appName}" is already initialized with different options`)
     }
     return { app: existing, created: false }
@@ -78,6 +82,7 @@ export function makeFirebaseDriver(cfg: FirebaseIdentityConfig): IdentityDriver 
   const apiKey = cfg.apiKey.trim()
   const authDomain = cfg.authDomain.trim()
   const tenantId = cfg.tenantId.trim()
+  const projectId = cfg.projectId?.trim() || undefined
   const appName = cfg.appName ?? 'pico-identity'
   if (!apiKey || !authDomain || !tenantId) {
     throw new Error('FirebaseIdentityConfig: apiKey, authDomain and tenantId are required')
@@ -86,8 +91,13 @@ export function makeFirebaseDriver(cfg: FirebaseIdentityConfig): IdentityDriver 
     throw new Error(`FirebaseIdentityConfig: invalid appName "${appName}"`)
   }
 
-  const { app, created } = getOrCreateApp({ ...cfg, apiKey, authDomain, tenantId }, appName)
+  const { app, created } = getOrCreateApp({ ...cfg, apiKey, authDomain, tenantId, projectId }, appName)
   const { auth, ensurePersistence } = initSessionAuth(app, created)
+  if (auth.tenantId && auth.tenantId !== tenantId) {
+    throw new Error(
+      `FirebaseIdentityConfig: appName "${appName}" is already bound to a different tenantId; pass a distinct appName`,
+    )
+  }
   auth.tenantId = tenantId
 
   async function prepare(): Promise<Auth> {
