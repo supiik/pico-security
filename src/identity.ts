@@ -337,7 +337,7 @@ export function parseIdentitySession(
     return { ok: false, reason: 'invalid_token' }
   }
   const res = validateIdentityClaims(claims, policy, nowMs, { requireExp: true })
-  if (!res.ok) return res
+  if (!('identity' in res)) return { ok: false, reason: res.reason }
   const { sub, email, groups, authTimeS, issuedAtS, expiresAtS } = res.identity
   return {
     ok: true,
@@ -376,7 +376,7 @@ export function makeIdentityVerifier(verifier: IdTokenVerifier, opts: IdentityVe
       return null
     }
     const res = validateIdentityClaims(decoded, policy, now())
-    if (!res.ok) {
+    if (!('identity' in res)) {
       const uid = typeof decoded?.uid === 'string' && decoded.uid.trim()
         ? decoded.uid.trim()
         : typeof decoded?.sub === 'string' && decoded.sub.trim()
@@ -442,7 +442,7 @@ export function makeIdentityLogin(cfg: IdentityLoginConfig, driver: IdentityDriv
       return null
     }
     let parsed = parseIdentitySession(token, policy, now())
-    if (!parsed.ok && allowRefresh && (parsed.reason === 'token_too_old' || parsed.reason === 'token_expired')) {
+    if (!('session' in parsed) && allowRefresh && (parsed.reason === 'token_too_old' || parsed.reason === 'token_expired')) {
       try {
         token = await user.getIdToken(true)
       } catch {
@@ -450,7 +450,7 @@ export function makeIdentityLogin(cfg: IdentityLoginConfig, driver: IdentityDriv
       }
       parsed = parseIdentitySession(token, policy, now())
     }
-    return parsed.ok ? parsed.session : null
+    return 'session' in parsed ? parsed.session : null
   }
 
   async function logout(): Promise<void> {
@@ -663,7 +663,7 @@ export function makeIdentityLogin(cfg: IdentityLoginConfig, driver: IdentityDriv
             const freshToken = await user.getIdToken(true)
             if (seq !== opSeq) return null
             const parsed = parseIdentitySession(freshToken, policy, now())
-            if (!parsed.ok) {
+            if (!('session' in parsed)) {
               await logout()
               return null
             }

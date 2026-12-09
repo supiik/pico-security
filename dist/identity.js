@@ -182,8 +182,8 @@ export function parseIdentitySession(idToken, policy, nowMs = Date.now()) {
         return { ok: false, reason: 'invalid_token' };
     }
     const res = validateIdentityClaims(claims, policy, nowMs, { requireExp: true });
-    if (!res.ok)
-        return res;
+    if (!('identity' in res))
+        return { ok: false, reason: res.reason };
     const { sub, email, groups, authTimeS, issuedAtS, expiresAtS } = res.identity;
     return {
         ok: true,
@@ -221,7 +221,7 @@ export function makeIdentityVerifier(verifier, opts) {
             return null;
         }
         const res = validateIdentityClaims(decoded, policy, now());
-        if (!res.ok) {
+        if (!('identity' in res)) {
             const uid = typeof decoded?.uid === 'string' && decoded.uid.trim()
                 ? decoded.uid.trim()
                 : typeof decoded?.sub === 'string' && decoded.sub.trim()
@@ -281,7 +281,7 @@ export function makeIdentityLogin(cfg, driver, deps = {}) {
             return null;
         }
         let parsed = parseIdentitySession(token, policy, now());
-        if (!parsed.ok && allowRefresh && (parsed.reason === 'token_too_old' || parsed.reason === 'token_expired')) {
+        if (!('session' in parsed) && allowRefresh && (parsed.reason === 'token_too_old' || parsed.reason === 'token_expired')) {
             try {
                 token = await user.getIdToken(true);
             }
@@ -290,7 +290,7 @@ export function makeIdentityLogin(cfg, driver, deps = {}) {
             }
             parsed = parseIdentitySession(token, policy, now());
         }
-        return parsed.ok ? parsed.session : null;
+        return 'session' in parsed ? parsed.session : null;
     }
     async function logout() {
         const previous = state.session;
@@ -521,7 +521,7 @@ export function makeIdentityLogin(cfg, driver, deps = {}) {
                         if (seq !== opSeq)
                             return null;
                         const parsed = parseIdentitySession(freshToken, policy, now());
-                        if (!parsed.ok) {
+                        if (!('session' in parsed)) {
                             await logout();
                             return null;
                         }
