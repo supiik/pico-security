@@ -1,11 +1,13 @@
 # @supiik/pico-security
 
-Bezpečnostné jadro aquaria a admin aplikácií produktov. Zdrojový TypeScript bez závislostí – používa ho frontend (Vite)
-aj backend (Lambda, Node 22). UI je v `@supiik/pico-ui`.
+Bezpečnostné jadro aquaria a admin aplikácií produktov. Jadro je zdrojový TypeScript bez závislostí – používa ho frontend (Vite)
+aj backend (Lambda/Cloud Run). Klientsky adaptér Identity Platform (`./identity-firebase`) vyžaduje voliteľnú peer závislosť `firebase`. UI je v `@supiik/pico-ui`.
 
 | Import | Obsah |
 |---|---|
 | `@supiik/pico-security/oidc` | prihlásenie cez Cognito (authorization code + PKCE, obnovenie tokenu); `name` oddelí dve prihlásenia v jednej aplikácii (terrarium: zákazník + podpora), `hasPendingLogin()` |
+| `@supiik/pico-security/identity` | Google Cloud Identity Platform bez závislostí: klientsky riadiaci stav pre `LoginShell` (`makeIdentityLogin`, e-mail/heslo, TOTP, obnova hesla, obnova tokenu každých 14 min, limit relácie 8 h) a backend overenie tokenu (`makeIdentityVerifier`: `checkRevoked=true`, povinný TOTP, tenant, `allowedGroups`, `iat` ≤ 15 min, `auth_time` ≤ 8 h) |
+| `@supiik/pico-security/identity-firebase` | adaptér Firebase Web SDK pre `./identity` (`makeFirebaseDriver`, `makeFirebaseLogin`); `browserSessionPersistence` (len `sessionStorage`), povinný tenant a TOTP (vyžaduje peer závislosť `firebase`) |
 | `@supiik/pico-security/apps` | register aplikácií z aquaria, `canOpen` (kto kam smie), `switchable` (prepínač) |
 | `@supiik/pico-security/auth` | backend (Lambda): operátor z tokenu, skupiny, `actionsOf`/`can` |
 | `@supiik/pico-security/contract` | kontrakt s rozcestníkom: `CustomerSummary`, `ProductStats`, `ProvisionInput/Result`, `SuspendInput/Result`, `ExtendInput/Result` (predĺženie po zaplatení faktúry), `Action`, `Operator` |

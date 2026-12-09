@@ -1,0 +1,111 @@
+// Browser Firebase Auth adapter for Google Cloud Identity Platform (@supiik/pico-security/identity).
+// Separate subpath export so backend/AWS consumers of @supiik/pico-security never import the Firebase Web SDK.
+// Persistence is pinned to browserSessionPersistence (tab sessionStorage, matching oidc.ts).
+import { getApps, initializeApp } from 'firebase/app';
+import { browserSessionPersistence, getAuth, getMultiFactorResolver, initializeAuth, sendPasswordResetEmail, setPersistence, signInWithEmailAndPassword, signOut, TotpMultiFactorGenerator, } from 'firebase/auth';
+import { makeIdentityLogin } from "./identity.js";
+const APP_NAME_RE = /^[a-z][a-z0-9-]{0,30}$/;
+function getOrCreateApp(cfg, appName) {
+    const existing = getApps().find((a) => a.name === appName);
+    if (existing) {
+        if (existing.options.apiKey !== cfg.apiKey || existing.options.authDomain !== cfg.authDomain) {
+            throw new Error(`FirebaseIdentityConfig: appName "${appName}" is already initialized with different options`);
+        }
+        return { app: existing, created: false };
+    }
+    const app = initializeApp({
+        apiKey: cfg.apiKey,
+        authDomain: cfg.authDomain,
+        ...(cfg.projectId ? { projectId: cfg.projectId } : {}),
+    }, appName);
+    return { app, created: true };
+}
+function initSessionAuth(app, created) {
+    if (created) {
+        try {
+            const auth = initializeAuth(app, { persistence: browserSessionPersistence });
+            return { auth, ensurePersistence: async () => { } };
+        }
+        catch { /* fall back to getAuth if Auth was already initialized on this app */ }
+    }
+    const auth = getAuth(app);
+    let persisted = false;
+    return {
+        auth,
+        ensurePersistence: async () => {
+            if (persisted)
+                return;
+            await setPersistence(auth, browserSessionPersistence);
+            persisted = true;
+        },
+    };
+}
+/** creates an IdentityDriver backed by the Firebase Web SDK, pinned to sessionStorage and the given tenant */
+export function makeFirebaseDriver(cfg) {
+    const apiKey = cfg.apiKey.trim();
+    const authDomain = cfg.authDomain.trim();
+    const tenantId = cfg.tenantId.trim();
+    const appName = cfg.appName ?? 'pico-identity';
+    if (!apiKey || !authDomain || !tenantId) {
+        throw new Error('FirebaseIdentityConfig: apiKey, authDomain and tenantId are required');
+    }
+    if (!APP_NAME_RE.test(appName)) {
+        throw new Error(`FirebaseIdentityConfig: invalid appName "${appName}"`);
+    }
+    const { app, created } = getOrCreateApp({ ...cfg, apiKey, authDomain, tenantId }, appName);
+    const { auth, ensurePersistence } = initSessionAuth(app, created);
+    auth.tenantId = tenantId;
+    async function prepare() {
+        await ensurePersistence();
+        auth.tenantId = tenantId;
+        return auth;
+    }
+    return {
+        async ready() {
+            const a = await prepare();
+            await a.authStateReady();
+            return a.currentUser;
+        },
+        currentUser() {
+            return auth.currentUser;
+        },
+        async signIn(email, password) {
+            const a = await prepare();
+            try {
+                const cred = await signInWithEmailAndPassword(a, email, password);
+                return { kind: 'signedIn', user: cred.user };
+            }
+            catch (err) {
+                const code = err?.code;
+                if (code !== 'auth/multi-factor-auth-required')
+                    throw err;
+                const resolver = getMultiFactorResolver(a, err);
+                const totpHint = resolver.hints.find((h) => h.factorId === TotpMultiFactorGenerator.FACTOR_ID);
+                if (!totpHint) {
+                    throw Object.assign(new Error('TOTP second factor is required'), { code: 'auth/unsupported-second-factor' });
+                }
+                return {
+                    kind: 'mfaRequired',
+                    totp: {
+                        async resolve(totpCode) {
+                            const assertion = TotpMultiFactorGenerator.assertionForSignIn(totpHint.uid, totpCode);
+                            const cred = await resolver.resolveSignIn(assertion);
+                            return cred.user;
+                        },
+                    },
+                };
+            }
+        },
+        async sendPasswordReset(email) {
+            const a = await prepare();
+            await sendPasswordResetEmail(a, email);
+        },
+        async signOut() {
+            await signOut(auth);
+        },
+    };
+}
+/** convenience factory combining makeFirebaseDriver with makeIdentityLogin */
+export function makeFirebaseLogin(cfg, deps) {
+    return makeIdentityLogin(cfg, makeFirebaseDriver(cfg), deps);
+}

@@ -1,0 +1,150 @@
+// Browser Firebase Auth adapter for Google Cloud Identity Platform (@supiik/pico-security/identity).
+// Separate subpath export so backend/AWS consumers of @supiik/pico-security never import the Firebase Web SDK.
+// Persistence is pinned to browserSessionPersistence (tab sessionStorage, matching oidc.ts).
+import { getApps, initializeApp } from 'firebase/app'
+import type { FirebaseApp } from 'firebase/app'
+import {
+  browserSessionPersistence,
+  getAuth,
+  getMultiFactorResolver,
+  initializeAuth,
+  sendPasswordResetEmail,
+  setPersistence,
+  signInWithEmailAndPassword,
+  signOut,
+  TotpMultiFactorGenerator,
+} from 'firebase/auth'
+import type { Auth, MultiFactorError } from 'firebase/auth'
+import { makeIdentityLogin } from './identity.ts'
+import type { IdentityDriver, IdentityLoginConfig, IdentityLoginDeps, SignInOutcome } from './identity.ts'
+
+export interface FirebaseIdentityConfig {
+  /** public Firebase Web API key (restricted by HTTP referrer in GCP) */
+  apiKey: string
+  /** authorized authDomain for this environment */
+  authDomain: string
+  /** optional GCP project ID */
+  projectId?: string
+  /** Identity Platform tenant ID (required; binds all sign-in and reset calls to this tenant) */
+  tenantId: string
+  /** named Firebase app instance to isolate concurrent sign-ins (e.g. terrarium customer + support) */
+  appName?: string
+}
+
+export interface FirebaseLoginConfig extends FirebaseIdentityConfig, Omit<IdentityLoginConfig, 'tenantId'> {}
+
+const APP_NAME_RE = /^[a-z][a-z0-9-]{0,30}$/
+
+function getOrCreateApp(cfg: FirebaseIdentityConfig, appName: string): { app: FirebaseApp; created: boolean } {
+  const existing = getApps().find((a) => a.name === appName)
+  if (existing) {
+    if (existing.options.apiKey !== cfg.apiKey || existing.options.authDomain !== cfg.authDomain) {
+      throw new Error(`FirebaseIdentityConfig: appName "${appName}" is already initialized with different options`)
+    }
+    return { app: existing, created: false }
+  }
+  const app = initializeApp(
+    {
+      apiKey: cfg.apiKey,
+      authDomain: cfg.authDomain,
+      ...(cfg.projectId ? { projectId: cfg.projectId } : {}),
+    },
+    appName,
+  )
+  return { app, created: true }
+}
+
+function initSessionAuth(app: FirebaseApp, created: boolean): { auth: Auth; ensurePersistence: () => Promise<void> } {
+  if (created) {
+    try {
+      const auth = initializeAuth(app, { persistence: browserSessionPersistence })
+      return { auth, ensurePersistence: async () => {} }
+    } catch { /* fall back to getAuth if Auth was already initialized on this app */ }
+  }
+  const auth = getAuth(app)
+  let persisted = false
+  return {
+    auth,
+    ensurePersistence: async () => {
+      if (persisted) return
+      await setPersistence(auth, browserSessionPersistence)
+      persisted = true
+    },
+  }
+}
+
+/** creates an IdentityDriver backed by the Firebase Web SDK, pinned to sessionStorage and the given tenant */
+export function makeFirebaseDriver(cfg: FirebaseIdentityConfig): IdentityDriver {
+  const apiKey = cfg.apiKey.trim()
+  const authDomain = cfg.authDomain.trim()
+  const tenantId = cfg.tenantId.trim()
+  const appName = cfg.appName ?? 'pico-identity'
+  if (!apiKey || !authDomain || !tenantId) {
+    throw new Error('FirebaseIdentityConfig: apiKey, authDomain and tenantId are required')
+  }
+  if (!APP_NAME_RE.test(appName)) {
+    throw new Error(`FirebaseIdentityConfig: invalid appName "${appName}"`)
+  }
+
+  const { app, created } = getOrCreateApp({ ...cfg, apiKey, authDomain, tenantId }, appName)
+  const { auth, ensurePersistence } = initSessionAuth(app, created)
+  auth.tenantId = tenantId
+
+  async function prepare(): Promise<Auth> {
+    await ensurePersistence()
+    auth.tenantId = tenantId
+    return auth
+  }
+
+  return {
+    async ready() {
+      const a = await prepare()
+      await a.authStateReady()
+      return a.currentUser
+    },
+
+    currentUser() {
+      return auth.currentUser
+    },
+
+    async signIn(email: string, password: string): Promise<SignInOutcome> {
+      const a = await prepare()
+      try {
+        const cred = await signInWithEmailAndPassword(a, email, password)
+        return { kind: 'signedIn', user: cred.user }
+      } catch (err) {
+        const code = (err as { code?: unknown } | null | undefined)?.code
+        if (code !== 'auth/multi-factor-auth-required') throw err
+        const resolver = getMultiFactorResolver(a, err as MultiFactorError)
+        const totpHint = resolver.hints.find((h) => h.factorId === TotpMultiFactorGenerator.FACTOR_ID)
+        if (!totpHint) {
+          throw Object.assign(new Error('TOTP second factor is required'), { code: 'auth/unsupported-second-factor' })
+        }
+        return {
+          kind: 'mfaRequired',
+          totp: {
+            async resolve(totpCode: string) {
+              const assertion = TotpMultiFactorGenerator.assertionForSignIn(totpHint.uid, totpCode)
+              const cred = await resolver.resolveSignIn(assertion)
+              return cred.user
+            },
+          },
+        }
+      }
+    },
+
+    async sendPasswordReset(email: string): Promise<void> {
+      const a = await prepare()
+      await sendPasswordResetEmail(a, email)
+    },
+
+    async signOut(): Promise<void> {
+      await signOut(auth)
+    },
+  }
+}
+
+/** convenience factory combining makeFirebaseDriver with makeIdentityLogin */
+export function makeFirebaseLogin(cfg: FirebaseLoginConfig, deps?: IdentityLoginDeps) {
+  return makeIdentityLogin(cfg, makeFirebaseDriver(cfg), deps)
+}

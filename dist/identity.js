@@ -1,0 +1,512 @@
+// Google Cloud Identity Platform sign-in controller (frontend) and token verifier (backend).
+// Dependency-free core: the browser Firebase SDK adapter lives in ./identity-firebase.ts so Node/Lambda/Cloud Run
+// services importing makeIdentityVerifier never pull the Firebase Web SDK.
+//
+// Security rules enforced on both client and backend (aquarium/CLAUDE.md, infra/gcp/README.md):
+//   - mandatory TOTP second factor (firebase.sign_in_second_factor === 'totp')
+//   - strict tenant match (firebase.tenant === tenantId; rejects project-level and cross-tenant tokens)
+//   - per-app group authorization via canOpen(allowedGroups, groups) from apps.ts
+//   - ID token max age 15 min from iat (client forces refresh at 14 min; backend rejects > 15 min)
+//   - interactive session max lifetime 8 h from auth_time (client logs out; backend rejects > 8 h)
+//   - backend always verifies signature and revocation (checkRevoked = true)
+//   - coarse client errors: never reveal whether an account exists, never expose raw server messages
+import { canOpen } from "./apps.js";
+import { decodeJwt } from "./oidc.js";
+/** custom claim carrying operator groups on Identity Platform accounts */
+export const GROUPS_CLAIM = 'groups';
+/** max ID token age from iat: 15 minutes (Identity Platform tokens carry a 1 h exp) */
+export const MAX_TOKEN_AGE_S = 15 * 60;
+/** lead time before MAX_TOKEN_AGE_S or exp at which the client forces a token refresh */
+export const TOKEN_REFRESH_MARGIN_S = 60;
+/** max interactive session lifetime from auth_time: 8 hours (refresh tokens otherwise do not expire) */
+export const MAX_SESSION_S = 8 * 60 * 60;
+/** small tolerance for future iat/auth_time timestamps caused by minor clock drift */
+export const CLOCK_SKEW_S = 60;
+/** second-factor identifier issued by Identity Platform for TOTP */
+export const TOTP_FACTOR = 'totp';
+function assertPositiveFinite(value, name) {
+    if (!Number.isFinite(value) || value <= 0)
+        throw new Error(`Invalid ${name}: must be a positive finite number`);
+    return value;
+}
+function normalizePolicy(policy) {
+    const tenantId = policy.tenantId.trim();
+    if (!tenantId)
+        throw new Error('IdentityPolicy: tenantId must be non-empty');
+    return {
+        tenantId,
+        allowedGroups: policy.allowedGroups,
+        requireMfa: policy.requireMfa !== false,
+        maxTokenAgeS: assertPositiveFinite(policy.maxTokenAgeS ?? MAX_TOKEN_AGE_S, 'maxTokenAgeS'),
+        maxSessionS: assertPositiveFinite(policy.maxSessionS ?? MAX_SESSION_S, 'maxSessionS'),
+    };
+}
+/** extracts operator groups from Identity Platform custom claims */
+export function identityGroupsOf(claims) {
+    const raw = claims?.[GROUPS_CLAIM];
+    return Array.isArray(raw) ? raw.filter((x) => typeof x === 'string' && x.length > 0) : [];
+}
+function errorCodeOf(err) {
+    const code = err?.code;
+    return typeof code === 'string' ? code : '';
+}
+const CREDENTIAL_ERROR_CODES = new Set([
+    'auth/invalid-credential',
+    'auth/user-not-found',
+    'auth/wrong-password',
+    'auth/invalid-email',
+    'auth/user-disabled',
+    // Returning a distinct message for weak passwords on sign-in would confirm that the account and password exist.
+    'auth/password-does-not-meet-requirements',
+]);
+const TOTP_ERROR_CODES = new Set([
+    'auth/invalid-verification-code',
+    'auth/missing-verification-code',
+    'auth/code-expired',
+]);
+const RESET_SILENT_CODES = new Set([
+    'auth/user-not-found',
+    'auth/invalid-email',
+    'auth/user-disabled',
+]);
+/** maps Firebase Auth errors to coarse LoginShell error codes; never exposes raw server messages */
+export function mapIdentityError(err, context) {
+    const code = errorCodeOf(err);
+    if (code === 'auth/too-many-requests')
+        return 'tooManyAttempts';
+    if (code === 'auth/network-request-failed')
+        return 'network';
+    if (context === 'credentials' && CREDENTIAL_ERROR_CODES.has(code))
+        return 'invalidCredentials';
+    if (context === 'totp' && TOTP_ERROR_CODES.has(code))
+        return 'invalidCode';
+    return 'unknown';
+}
+/** validates Identity Platform token claims against MFA, tenant, group, iat and auth_time policy */
+export function validateIdentityClaims(claims, policy, nowMs = Date.now(), opts = {}) {
+    const p = normalizePolicy(policy);
+    const nowS = nowMs / 1000;
+    const sub = typeof claims.uid === 'string' && claims.uid
+        ? claims.uid
+        : typeof claims.sub === 'string' && claims.sub
+            ? claims.sub
+            : '';
+    if (!sub)
+        return { ok: false, reason: 'missing_subject' };
+    const fb = typeof claims.firebase === 'object' && claims.firebase !== null
+        ? claims.firebase
+        : null;
+    if (p.requireMfa && fb?.sign_in_second_factor !== TOTP_FACTOR) {
+        return { ok: false, reason: 'no_mfa' };
+    }
+    if (fb?.tenant !== p.tenantId) {
+        return { ok: false, reason: 'wrong_tenant' };
+    }
+    const groups = identityGroupsOf(claims);
+    if (!groups.length)
+        return { ok: false, reason: 'no_groups' };
+    if (!canOpen(p.allowedGroups, groups))
+        return { ok: false, reason: 'group_not_allowed' };
+    const authTime = claims.auth_time;
+    if (typeof authTime !== 'number' || !Number.isFinite(authTime)) {
+        return { ok: false, reason: 'missing_auth_time' };
+    }
+    if (authTime > nowS + CLOCK_SKEW_S)
+        return { ok: false, reason: 'future_auth_time' };
+    if (nowS - authTime > p.maxSessionS)
+        return { ok: false, reason: 'session_expired' };
+    const iat = claims.iat;
+    if (typeof iat !== 'number' || !Number.isFinite(iat)) {
+        return { ok: false, reason: 'missing_iat' };
+    }
+    if (iat > nowS + CLOCK_SKEW_S)
+        return { ok: false, reason: 'future_iat' };
+    if (nowS - iat > p.maxTokenAgeS)
+        return { ok: false, reason: 'token_too_old' };
+    const exp = claims.exp;
+    if (opts.requireExp) {
+        if (typeof exp !== 'number' || !Number.isFinite(exp) || exp <= nowS) {
+            return { ok: false, reason: 'token_expired' };
+        }
+    }
+    const expiresAtS = typeof exp === 'number' && Number.isFinite(exp) ? exp : iat + p.maxTokenAgeS;
+    return {
+        ok: true,
+        identity: {
+            sub,
+            email: typeof claims.email === 'string' ? claims.email : '',
+            groups,
+            authTimeS: authTime,
+            issuedAtS: iat,
+            expiresAtS,
+        },
+    };
+}
+/**
+ * Decodes an ID token on the client (without signature check; backend verifies signature and revocation)
+ * and enforces the same MFA, tenant, group, iat and auth_time policy before accepting a session.
+ */
+export function parseIdentitySession(idToken, policy, nowMs = Date.now()) {
+    let claims;
+    try {
+        claims = decodeJwt(idToken);
+    }
+    catch {
+        return { ok: false, reason: 'invalid_token' };
+    }
+    const res = validateIdentityClaims(claims, policy, nowMs, { requireExp: true });
+    if (!res.ok)
+        return res;
+    const { sub, email, groups, authTimeS, issuedAtS, expiresAtS } = res.identity;
+    return {
+        ok: true,
+        session: {
+            idToken,
+            sub,
+            email,
+            groups,
+            authTime: authTimeS * 1000,
+            issuedAt: issuedAtS * 1000,
+            expiresAt: expiresAtS * 1000,
+        },
+    };
+}
+/**
+ * Backend verifier for Identity Platform operator ID tokens (Cloud Run APIs).
+ * Fail-closed: always checks signature and token revocation (checkRevoked = true), TOTP MFA, tenant ID,
+ * per-app group membership, 15 min token age (iat) and 8 h session lifetime (auth_time).
+ */
+export function makeIdentityVerifier(verifier, opts) {
+    const policy = normalizePolicy(opts);
+    const now = opts.now ?? (() => Date.now());
+    return async (token) => {
+        if (!token) {
+            opts.onReject?.({ reason: 'missing_token' });
+            return null;
+        }
+        let decoded;
+        try {
+            decoded = await verifier.verifyIdToken(token, true);
+        }
+        catch (err) {
+            const code = errorCodeOf(err);
+            opts.onReject?.({ reason: code || 'invalid_token' });
+            return null;
+        }
+        const res = validateIdentityClaims(decoded, policy, now());
+        if (!res.ok) {
+            const uid = typeof decoded.uid === 'string' && decoded.uid
+                ? decoded.uid
+                : typeof decoded.sub === 'string' && decoded.sub
+                    ? decoded.sub
+                    : undefined;
+            opts.onReject?.({ ...(uid ? { uid } : {}), reason: res.reason });
+            return null;
+        }
+        return { sub: res.identity.sub, email: res.identity.email, groups: res.identity.groups };
+    };
+}
+/**
+ * Frontend sign-in controller driving @supiik/pico-ui/LoginShell.vue over an IdentityDriver.
+ * Holds any pending TOTP challenge only in closure memory, enforces 15 min token refresh and 8 h max session,
+ * and signs out immediately if MFA, tenant or group policy is not met.
+ */
+export function makeIdentityLogin(cfg, driver, deps = {}) {
+    const policy = normalizePolicy(cfg);
+    const now = deps.now ?? (() => Date.now());
+    const refreshMarginS = Math.min(TOKEN_REFRESH_MARGIN_S, policy.maxTokenAgeS / 2);
+    let state = { step: 'credentials', busy: false, error: null, session: null };
+    let pendingTotp = null;
+    let opSeq = 0;
+    let refreshing = null;
+    const listeners = new Set();
+    function setState(patch) {
+        state = { ...state, ...patch };
+        for (const listener of listeners)
+            listener(state);
+    }
+    async function safeSignOut() {
+        try {
+            await driver.signOut();
+        }
+        catch { /* ignore sign-out transport errors so local state is still cleared */ }
+    }
+    function isSessionWithinLifetime(s) {
+        const nowS = now() / 1000;
+        const authS = s.authTime / 1000;
+        return authS <= nowS + CLOCK_SKEW_S && nowS - authS <= policy.maxSessionS;
+    }
+    function isTokenFresh(s) {
+        const nowS = now() / 1000;
+        const iatS = s.issuedAt / 1000;
+        const expS = s.expiresAt / 1000;
+        return (iatS <= nowS + CLOCK_SKEW_S
+            && nowS - iatS < policy.maxTokenAgeS - refreshMarginS
+            && expS - refreshMarginS > nowS);
+    }
+    /** reads and validates the user's token; refreshes once if the cached token is older than maxTokenAgeS */
+    async function acceptUser(user, allowRefresh) {
+        let token;
+        try {
+            token = await user.getIdToken(false);
+        }
+        catch {
+            return null;
+        }
+        let parsed = parseIdentitySession(token, policy, now());
+        if (!parsed.ok && allowRefresh && (parsed.reason === 'token_too_old' || parsed.reason === 'token_expired')) {
+            try {
+                token = await user.getIdToken(true);
+            }
+            catch {
+                return null;
+            }
+            parsed = parseIdentitySession(token, policy, now());
+        }
+        return parsed.ok ? parsed.session : null;
+    }
+    async function logout() {
+        opSeq++;
+        pendingTotp = null;
+        refreshing = null;
+        setState({ step: 'credentials', busy: false, error: null, session: null });
+        if (cfg.onLogout) {
+            try {
+                await cfg.onLogout();
+            }
+            catch { /* best-effort server revocation */ }
+        }
+        await safeSignOut();
+    }
+    return {
+        state() {
+            return state;
+        },
+        subscribe(listener) {
+            listeners.add(listener);
+            return () => { listeners.delete(listener); };
+        },
+        /** restores an existing browser-session sign-in on startup, refreshing stale tokens if still within 8 h */
+        async init() {
+            const seq = ++opSeq;
+            setState({ busy: true, error: null });
+            try {
+                const user = await driver.ready();
+                if (seq !== opSeq)
+                    return null;
+                if (!user) {
+                    setState({ busy: false, session: null });
+                    return null;
+                }
+                const session = await acceptUser(user, true);
+                if (seq !== opSeq)
+                    return null;
+                if (!session) {
+                    await safeSignOut();
+                    if (seq !== opSeq)
+                        return null;
+                    setState({ step: 'credentials', busy: false, error: null, session: null });
+                    return null;
+                }
+                setState({ step: 'credentials', busy: false, error: null, session });
+                return session;
+            }
+            catch {
+                if (seq !== opSeq)
+                    return null;
+                await safeSignOut();
+                if (seq !== opSeq)
+                    return null;
+                setState({ step: 'credentials', busy: false, error: null, session: null });
+                return null;
+            }
+        },
+        async submitCredentials(email, password) {
+            if (state.busy)
+                return null;
+            const trimmed = email.trim();
+            if (!trimmed || !password) {
+                setState({ error: 'invalidCredentials' });
+                return null;
+            }
+            const seq = ++opSeq;
+            pendingTotp = null;
+            setState({ busy: true, error: null });
+            try {
+                const outcome = await driver.signIn(trimmed, password);
+                if (seq !== opSeq) {
+                    if (outcome.kind === 'signedIn')
+                        await safeSignOut();
+                    return null;
+                }
+                if (outcome.kind === 'mfaRequired') {
+                    pendingTotp = outcome.totp;
+                    setState({ step: 'totp', busy: false, error: null });
+                    return null;
+                }
+                const session = await acceptUser(outcome.user, false);
+                if (seq !== opSeq) {
+                    await safeSignOut();
+                    return null;
+                }
+                if (!session) {
+                    await safeSignOut();
+                    if (seq !== opSeq)
+                        return null;
+                    setState({ step: 'credentials', busy: false, error: 'invalidCredentials', session: null });
+                    return null;
+                }
+                setState({ step: 'credentials', busy: false, error: null, session });
+                return session;
+            }
+            catch (err) {
+                if (seq !== opSeq)
+                    return null;
+                setState({ busy: false, error: mapIdentityError(err, 'credentials') });
+                return null;
+            }
+        },
+        async submitTotp(code) {
+            if (state.busy)
+                return null;
+            const normalized = code.replace(/\s+/g, '');
+            if (!/^\d{6}$/.test(normalized)) {
+                setState({ error: 'invalidCode' });
+                return null;
+            }
+            const challenge = pendingTotp;
+            if (!challenge) {
+                setState({ step: 'credentials', error: 'unknown' });
+                return null;
+            }
+            const seq = ++opSeq;
+            setState({ busy: true, error: null });
+            try {
+                const user = await challenge.resolve(normalized);
+                if (seq !== opSeq) {
+                    await safeSignOut();
+                    return null;
+                }
+                pendingTotp = null;
+                const session = await acceptUser(user, false);
+                if (seq !== opSeq) {
+                    await safeSignOut();
+                    return null;
+                }
+                if (!session) {
+                    await safeSignOut();
+                    if (seq !== opSeq)
+                        return null;
+                    setState({ step: 'credentials', busy: false, error: 'invalidCredentials', session: null });
+                    return null;
+                }
+                setState({ step: 'credentials', busy: false, error: null, session });
+                return session;
+            }
+            catch (err) {
+                if (seq !== opSeq)
+                    return null;
+                const codeStr = errorCodeOf(err);
+                if (codeStr === 'auth/session-expired') {
+                    pendingTotp = null;
+                    setState({ step: 'credentials', busy: false, error: 'unknown' });
+                    return null;
+                }
+                setState({ busy: false, error: mapIdentityError(err, 'totp') });
+                return null;
+            }
+        },
+        async submitReset(email) {
+            if (state.busy)
+                return;
+            const trimmed = email.trim();
+            if (!trimmed)
+                return;
+            const seq = ++opSeq;
+            pendingTotp = null;
+            setState({ busy: true, error: null });
+            try {
+                await driver.sendPasswordReset(trimmed);
+                if (seq !== opSeq)
+                    return;
+                setState({ step: 'resetSent', busy: false, error: null });
+            }
+            catch (err) {
+                if (seq !== opSeq)
+                    return;
+                if (RESET_SILENT_CODES.has(errorCodeOf(err))) {
+                    setState({ step: 'resetSent', busy: false, error: null });
+                    return;
+                }
+                setState({ busy: false, error: mapIdentityError(err, 'reset') });
+            }
+        },
+        forgot() {
+            if (state.busy)
+                return;
+            opSeq++;
+            pendingTotp = null;
+            setState({ step: 'reset', error: null });
+        },
+        back() {
+            if (state.busy)
+                return;
+            opSeq++;
+            pendingTotp = null;
+            setState({ step: 'credentials', error: null });
+        },
+        /** current session, or null once the 8 h interactive session limit has elapsed (pure read; idToken()/init() perform sign-out) */
+        current() {
+            const s = state.session;
+            if (!s || !isSessionWithinLifetime(s))
+                return null;
+            return s;
+        },
+        /**
+         * Returns a valid ID token (< 15 min old, session <= 8 h), forcing a refresh once the token is 14 min old.
+         * Signs out and returns null if the session expired, the token was revoked, or groups no longer permit access.
+         */
+        async idToken() {
+            const s = state.session;
+            const user = driver.currentUser();
+            if (!s || !user)
+                return null;
+            if (!isSessionWithinLifetime(s)) {
+                await logout();
+                return null;
+            }
+            if (isTokenFresh(s))
+                return s.idToken;
+            if (!refreshing) {
+                const seq = opSeq;
+                let current = null;
+                current = (async () => {
+                    try {
+                        const freshToken = await user.getIdToken(true);
+                        if (seq !== opSeq)
+                            return null;
+                        const parsed = parseIdentitySession(freshToken, policy, now());
+                        if (!parsed.ok) {
+                            await logout();
+                            return null;
+                        }
+                        setState({ session: parsed.session });
+                        return parsed.session.idToken;
+                    }
+                    catch {
+                        if (seq === opSeq)
+                            await logout();
+                        return null;
+                    }
+                    finally {
+                        if (refreshing === current)
+                            refreshing = null;
+                    }
+                })();
+                refreshing = current;
+            }
+            return refreshing;
+        },
+        logout,
+    };
+}
