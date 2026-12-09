@@ -1,7 +1,7 @@
 {
   "name": "@supiik/pico-security",
-  "version": "0.9.0",
-  "description": "Bezpečnostné jadro aquaria a admin aplikácií: prihlásenie operátora (OIDC + PKCE), pravidlá prístupu k aplikáciám, kontrola skupín v Lambde a kontrakt s rozcestníkom, šifrovanie osobných údajov (KEK/DEK, blind indexy). Bez závislostí.",
+  "version": "0.10.0",
+  "description": "Bezpečnostné jadro aquaria a admin aplikácií: prihlásenie operátora (OIDC + PKCE, Identity Platform), pravidlá prístupu k aplikáciám, kontrola skupín a tokenov, kontrakt s rozcestníkom, šifrovanie osobných údajov (KEK/DEK, blind indexy).",
   "license": "UNLICENSED",
   "private": true,
   "type": "module",
@@ -45,6 +45,22 @@
     "./log": {
       "types": "./src/log.ts",
       "default": "./dist/log.js"
+    },
+    "./identity": {
+      "types": "./src/identity.ts",
+      "default": "./dist/identity.js"
+    },
+    "./identity-firebase": {
+      "types": "./src/identity-firebase.ts",
+      "default": "./dist/identity-firebase.js"
+    }
+  },
+  "peerDependencies": {
+    "firebase": "^13.4.0"
+  },
+  "peerDependenciesMeta": {
+    "firebase": {
+      "optional": true
     }
   },
   "scripts": {
@@ -54,6 +70,7 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
+    "firebase": "^13.4.0",
     "typescript": "^6.0.3",
     "vitest": "^5.1.2"
   },

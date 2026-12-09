@@ -1,7 +1,7 @@
 # pico-security – pokyny pre Claude
 
-Zdrojový balík `@supiik/pico-security`: bezpečnostné jadro aquaria a admin aplikácií. Bez závislostí (beží v prehliadači aj v Lambde).
-Popis exportov v README.md. Komentáre po slovensky. UI je v `@supiik/pico-ui` – sem nepatrí.
+Zdrojový balík `@supiik/pico-security`: bezpečnostné jadro aquaria a admin aplikácií. Jadro je bez závislostí (beží v prehliadači aj v Lambde/Cloud Run); voliteľná `peerDependency` `firebase` sa používa iba pre klientsky adaptér `./identity-firebase`.
+Popis exportov v README.md. Komentáre v kóde po anglicky (MGT-ADR-15; starší kód so slovenskými komentármi sa prepisuje pri zmene). UI je v `@supiik/pico-ui` – sem nepatrí.
 
 - **Git commity po anglicky** (conventional commits). **Kľúče a heslá nikdy do gitu.**
 - **Bezpečnosť je dôvod existencie:** `oidc.ts` (authorization code + PKCE bez tajomstva), `apps.ts` (`canOpen`) a `auth.ts`
