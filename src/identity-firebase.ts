@@ -8,15 +8,16 @@ import {
   getAuth,
   getMultiFactorResolver,
   initializeAuth,
+  multiFactor,
   sendPasswordResetEmail,
   setPersistence,
   signInWithEmailAndPassword,
   signOut,
   TotpMultiFactorGenerator,
 } from 'firebase/auth'
-import type { Auth, MultiFactorError } from 'firebase/auth'
+import type { Auth, MultiFactorError, User } from 'firebase/auth'
 import { makeIdentityLogin } from './identity.ts'
-import type { IdentityDriver, IdentityLoginConfig, IdentityLoginDeps, SignInOutcome } from './identity.ts'
+import type { IdentityDriver, IdentityLoginConfig, IdentityLoginDeps, SignInOutcome, TotpEnrollment } from './identity.ts'
 
 export interface FirebaseIdentityConfig {
   /** public Firebase Web API key (restricted by HTTP referrer in GCP) */
@@ -140,6 +141,23 @@ export function makeFirebaseDriver(cfg: FirebaseIdentityConfig): IdentityDriver 
             },
           },
         }
+      }
+    },
+
+    async startTotpEnroll(user, issuer = 'Pico Aquatic'): Promise<TotpEnrollment> {
+      const fbUser = user as User
+      const mfaUser = multiFactor(fbUser)
+      const session = await mfaUser.getSession()
+      const secret = await TotpMultiFactorGenerator.generateSecret(session)
+      const otpauthUri = secret.generateQrCodeUrl(fbUser.email || fbUser.uid, issuer)
+      return {
+        otpauthUri,
+        secretKey: secret.secretKey,
+        async finish(code: string) {
+          const assertion = TotpMultiFactorGenerator.assertionForEnrollment(secret, code)
+          await mfaUser.enroll(assertion, 'Authenticator')
+          return fbUser
+        },
       }
     },
 

@@ -1,6 +1,6 @@
 {
   "name": "@supiik/pico-security",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "Bezpečnostné jadro aquaria a admin aplikácií: prihlásenie operátora (OIDC + PKCE, Identity Platform), pravidlá prístupu k aplikáciám, kontrola skupín a tokenov, kontrakt s rozcestníkom, šifrovanie osobných údajov (KEK/DEK, blind indexy).",
   "license": "UNLICENSED",
   "private": true,

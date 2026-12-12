@@ -33,7 +33,7 @@ export const CLOCK_SKEW_S = 60
 export const TOTP_FACTOR = 'totp'
 
 /** step shown by @supiik/pico-ui/LoginShell.vue */
-export type LoginStep = 'credentials' | 'totp' | 'reset' | 'resetSent'
+export type LoginStep = 'credentials' | 'totp' | 'totpEnroll' | 'reset' | 'resetSent'
 
 /** coarse error codes shown by @supiik/pico-ui/LoginShell.vue */
 export type LoginError = 'invalidCredentials' | 'invalidCode' | 'tooManyAttempts' | 'network' | 'unknown'
@@ -51,11 +51,17 @@ export interface IdentitySession {
   expiresAt: number
 }
 
+export interface TotpEnrollPrompt {
+  otpauthUri: string
+  secretKey: string
+}
+
 export interface IdentityState {
   step: LoginStep
   busy: boolean
   error: LoginError | null
   session: IdentitySession | null
+  totpEnroll?: TotpEnrollPrompt | null
 }
 
 /** minimal signed-in user handle returned by an IdentityDriver */
@@ -68,6 +74,11 @@ export interface TotpChallenge {
   resolve(code: string): Promise<IdentityUser>
 }
 
+/** pending first-time TOTP enrollment held only in memory */
+export interface TotpEnrollment extends TotpEnrollPrompt {
+  finish(code: string): Promise<IdentityUser>
+}
+
 export type SignInOutcome =
   | { kind: 'signedIn'; user: IdentityUser }
   | { kind: 'mfaRequired'; totp: TotpChallenge }
@@ -75,6 +86,7 @@ export type SignInOutcome =
 /** browser auth adapter (implemented by ./identity-firebase.ts or a test double) */
 export interface IdentityDriver {
   signIn(email: string, password: string): Promise<SignInOutcome>
+  startTotpEnroll?(user: IdentityUser, issuer?: string): Promise<TotpEnrollment>
   sendPasswordReset(email: string): Promise<void>
   /** waits for initial persistence restoration and returns the signed-in user, if any */
   ready(): Promise<IdentityUser | null>
@@ -399,8 +411,9 @@ export function makeIdentityLogin(cfg: IdentityLoginConfig, driver: IdentityDriv
   const now = deps.now ?? (() => Date.now())
   const refreshMarginS = Math.min(TOKEN_REFRESH_MARGIN_S, policy.maxTokenAgeS / 2)
 
-  let state: IdentityState = { step: 'credentials', busy: false, error: null, session: null }
+  let state: IdentityState = { step: 'credentials', busy: false, error: null, session: null, totpEnroll: null }
   let pendingTotp: TotpChallenge | null = null
+  let pendingEnroll: TotpEnrollment | null = null
   let opSeq = 0
   let refreshing: Promise<string | null> | null = null
   const listeners = new Set<(s: IdentityState) => void>()
@@ -457,8 +470,9 @@ export function makeIdentityLogin(cfg: IdentityLoginConfig, driver: IdentityDriv
     const previous = state.session
     opSeq++
     pendingTotp = null
+    pendingEnroll = null
     refreshing = null
-    setState({ step: 'credentials', busy: false, error: null, session: null })
+    setState({ step: 'credentials', busy: false, error: null, session: null, totpEnroll: null })
     if (cfg.onLogout) {
       try {
         await cfg.onLogout(previous)
@@ -518,8 +532,9 @@ export function makeIdentityLogin(cfg: IdentityLoginConfig, driver: IdentityDriv
       const hadSession = state.session !== null
       const seq = ++opSeq
       pendingTotp = null
+      pendingEnroll = null
       refreshing = null
-      setState({ step: 'credentials', busy: true, error: null, session: null })
+      setState({ step: 'credentials', busy: true, error: null, session: null, totpEnroll: null })
       try {
         if (hadSession) await safeSignOut()
         if (seq !== opSeq) return null
@@ -539,12 +554,36 @@ export function makeIdentityLogin(cfg: IdentityLoginConfig, driver: IdentityDriv
           return null
         }
         if (!session) {
+          if (policy.requireMfa && driver.startTotpEnroll) {
+            let rawToken = ''
+            try {
+              rawToken = await outcome.user.getIdToken(false)
+            } catch { /* fall through to sign-out */ }
+            const strictCheck = rawToken ? parseIdentitySession(rawToken, policy, now()) : null
+            const noMfaCheck = rawToken ? parseIdentitySession(rawToken, { ...policy, requireMfa: false }, now()) : null
+            if (strictCheck && !('session' in strictCheck) && strictCheck.reason === 'no_mfa' && noMfaCheck && 'session' in noMfaCheck) {
+              const enrollment = await driver.startTotpEnroll(outcome.user)
+              if (seq !== opSeq) {
+                await safeSignOut()
+                return null
+              }
+              pendingEnroll = enrollment
+              setState({
+                step: 'totpEnroll',
+                busy: false,
+                error: null,
+                session: null,
+                totpEnroll: { otpauthUri: enrollment.otpauthUri, secretKey: enrollment.secretKey },
+              })
+              return null
+            }
+          }
           await safeSignOut()
           if (seq !== opSeq) return null
-          setState({ step: 'credentials', busy: false, error: 'invalidCredentials', session: null })
+          setState({ step: 'credentials', busy: false, error: 'invalidCredentials', session: null, totpEnroll: null })
           return null
         }
-        setState({ step: 'credentials', busy: false, error: null, session })
+        setState({ step: 'credentials', busy: false, error: null, session, totpEnroll: null })
         return session
       } catch (err) {
         if (seq !== opSeq) return null
@@ -555,25 +594,39 @@ export function makeIdentityLogin(cfg: IdentityLoginConfig, driver: IdentityDriv
 
     async submitTotp(code: string): Promise<IdentitySession | null> {
       if (state.busy) return null
+      const enrollment = pendingEnroll
       const challenge = pendingTotp
-      if (!challenge) {
-        setState({ step: 'credentials', error: 'unknown' })
+      if (!enrollment && !challenge) {
+        setState({ step: 'credentials', error: 'unknown', totpEnroll: null })
         return null
       }
+      const step: LoginStep = enrollment ? 'totpEnroll' : 'totp'
       const normalized = code.replace(/\s+/g, '')
       if (!/^\d{6}$/.test(normalized)) {
-        setState({ step: 'totp', error: 'invalidCode' })
+        setState({ step, error: 'invalidCode' })
         return null
       }
       const seq = ++opSeq
-      setState({ step: 'totp', busy: true, error: null })
+      setState({ step, busy: true, error: null })
       try {
-        const user = await challenge.resolve(normalized)
-        if (seq !== opSeq) {
-          await safeSignOut()
-          return null
+        let user: IdentityUser
+        if (enrollment) {
+          user = await enrollment.finish(normalized)
+          if (seq !== opSeq) {
+            await safeSignOut()
+            return null
+          }
+          pendingEnroll = null
+          // Refresh token immediately after enrollment so sign_in_second_factor='totp' is present.
+          await user.getIdToken(true)
+        } else {
+          user = await challenge!.resolve(normalized)
+          if (seq !== opSeq) {
+            await safeSignOut()
+            return null
+          }
+          pendingTotp = null
         }
-        pendingTotp = null
         const session = await acceptUser(user, false)
         if (seq !== opSeq) {
           await safeSignOut()
@@ -582,17 +635,18 @@ export function makeIdentityLogin(cfg: IdentityLoginConfig, driver: IdentityDriv
         if (!session) {
           await safeSignOut()
           if (seq !== opSeq) return null
-          setState({ step: 'credentials', busy: false, error: 'invalidCredentials', session: null })
+          setState({ step: 'credentials', busy: false, error: 'invalidCredentials', session: null, totpEnroll: null })
           return null
         }
-        setState({ step: 'credentials', busy: false, error: null, session })
+        setState({ step: 'credentials', busy: false, error: null, session, totpEnroll: null })
         return session
       } catch (err) {
         if (seq !== opSeq) return null
         const codeStr = errorCodeOf(err)
         if (TOTP_SESSION_EXPIRED_CODES.has(codeStr)) {
           pendingTotp = null
-          setState({ step: 'credentials', busy: false, error: 'unknown' })
+          pendingEnroll = null
+          setState({ step: 'credentials', busy: false, error: 'unknown', totpEnroll: null })
           return null
         }
         setState({ busy: false, error: mapIdentityError(err, 'totp') })
@@ -625,14 +679,18 @@ export function makeIdentityLogin(cfg: IdentityLoginConfig, driver: IdentityDriv
       if (state.busy) return
       opSeq++
       pendingTotp = null
-      setState({ step: 'reset', error: null })
+      pendingEnroll = null
+      setState({ step: 'reset', error: null, totpEnroll: null })
     },
 
     back(): void {
       if (state.busy) return
+      const hadEnroll = pendingEnroll !== null
       opSeq++
       pendingTotp = null
-      setState({ step: 'credentials', error: null })
+      pendingEnroll = null
+      setState({ step: 'credentials', error: null, totpEnroll: null })
+      if (hadEnroll) void safeSignOut()
     },
 
     /** current session, or null once the 8 h interactive session limit has elapsed (pure read; idToken()/init() perform sign-out) */

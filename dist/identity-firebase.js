@@ -2,7 +2,7 @@
 // Separate subpath export so backend/AWS consumers of @supiik/pico-security never import the Firebase Web SDK.
 // Persistence is pinned to browserSessionPersistence (tab sessionStorage, matching oidc.ts).
 import { getApps, initializeApp } from 'firebase/app';
-import { browserSessionPersistence, getAuth, getMultiFactorResolver, initializeAuth, sendPasswordResetEmail, setPersistence, signInWithEmailAndPassword, signOut, TotpMultiFactorGenerator, } from 'firebase/auth';
+import { browserSessionPersistence, getAuth, getMultiFactorResolver, initializeAuth, multiFactor, sendPasswordResetEmail, setPersistence, signInWithEmailAndPassword, signOut, TotpMultiFactorGenerator, } from 'firebase/auth';
 import { makeIdentityLogin } from "./identity.js";
 const APP_NAME_RE = /^[a-z][a-z0-9-]{0,30}$/;
 function getOrCreateApp(cfg, appName) {
@@ -101,6 +101,22 @@ export function makeFirebaseDriver(cfg) {
                     },
                 };
             }
+        },
+        async startTotpEnroll(user, issuer = 'Pico Aquatic') {
+            const fbUser = user;
+            const mfaUser = multiFactor(fbUser);
+            const session = await mfaUser.getSession();
+            const secret = await TotpMultiFactorGenerator.generateSecret(session);
+            const otpauthUri = secret.generateQrCodeUrl(fbUser.email || fbUser.uid, issuer);
+            return {
+                otpauthUri,
+                secretKey: secret.secretKey,
+                async finish(code) {
+                    const assertion = TotpMultiFactorGenerator.assertionForEnrollment(secret, code);
+                    await mfaUser.enroll(assertion, 'Authenticator');
+                    return fbUser;
+                },
+            };
         },
         async sendPasswordReset(email) {
             const a = await prepare();

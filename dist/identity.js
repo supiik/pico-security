@@ -242,8 +242,9 @@ export function makeIdentityLogin(cfg, driver, deps = {}) {
     const policy = normalizePolicy(cfg);
     const now = deps.now ?? (() => Date.now());
     const refreshMarginS = Math.min(TOKEN_REFRESH_MARGIN_S, policy.maxTokenAgeS / 2);
-    let state = { step: 'credentials', busy: false, error: null, session: null };
+    let state = { step: 'credentials', busy: false, error: null, session: null, totpEnroll: null };
     let pendingTotp = null;
+    let pendingEnroll = null;
     let opSeq = 0;
     let refreshing = null;
     const listeners = new Set();
@@ -296,8 +297,9 @@ export function makeIdentityLogin(cfg, driver, deps = {}) {
         const previous = state.session;
         opSeq++;
         pendingTotp = null;
+        pendingEnroll = null;
         refreshing = null;
-        setState({ step: 'credentials', busy: false, error: null, session: null });
+        setState({ step: 'credentials', busy: false, error: null, session: null, totpEnroll: null });
         if (cfg.onLogout) {
             try {
                 await cfg.onLogout(previous);
@@ -361,8 +363,9 @@ export function makeIdentityLogin(cfg, driver, deps = {}) {
             const hadSession = state.session !== null;
             const seq = ++opSeq;
             pendingTotp = null;
+            pendingEnroll = null;
             refreshing = null;
-            setState({ step: 'credentials', busy: true, error: null, session: null });
+            setState({ step: 'credentials', busy: true, error: null, session: null, totpEnroll: null });
             try {
                 if (hadSession)
                     await safeSignOut();
@@ -385,13 +388,38 @@ export function makeIdentityLogin(cfg, driver, deps = {}) {
                     return null;
                 }
                 if (!session) {
+                    if (policy.requireMfa && driver.startTotpEnroll) {
+                        let rawToken = '';
+                        try {
+                            rawToken = await outcome.user.getIdToken(false);
+                        }
+                        catch { /* fall through to sign-out */ }
+                        const strictCheck = rawToken ? parseIdentitySession(rawToken, policy, now()) : null;
+                        const noMfaCheck = rawToken ? parseIdentitySession(rawToken, { ...policy, requireMfa: false }, now()) : null;
+                        if (strictCheck && !('session' in strictCheck) && strictCheck.reason === 'no_mfa' && noMfaCheck && 'session' in noMfaCheck) {
+                            const enrollment = await driver.startTotpEnroll(outcome.user);
+                            if (seq !== opSeq) {
+                                await safeSignOut();
+                                return null;
+                            }
+                            pendingEnroll = enrollment;
+                            setState({
+                                step: 'totpEnroll',
+                                busy: false,
+                                error: null,
+                                session: null,
+                                totpEnroll: { otpauthUri: enrollment.otpauthUri, secretKey: enrollment.secretKey },
+                            });
+                            return null;
+                        }
+                    }
                     await safeSignOut();
                     if (seq !== opSeq)
                         return null;
-                    setState({ step: 'credentials', busy: false, error: 'invalidCredentials', session: null });
+                    setState({ step: 'credentials', busy: false, error: 'invalidCredentials', session: null, totpEnroll: null });
                     return null;
                 }
-                setState({ step: 'credentials', busy: false, error: null, session });
+                setState({ step: 'credentials', busy: false, error: null, session, totpEnroll: null });
                 return session;
             }
             catch (err) {
@@ -404,25 +432,40 @@ export function makeIdentityLogin(cfg, driver, deps = {}) {
         async submitTotp(code) {
             if (state.busy)
                 return null;
+            const enrollment = pendingEnroll;
             const challenge = pendingTotp;
-            if (!challenge) {
-                setState({ step: 'credentials', error: 'unknown' });
+            if (!enrollment && !challenge) {
+                setState({ step: 'credentials', error: 'unknown', totpEnroll: null });
                 return null;
             }
+            const step = enrollment ? 'totpEnroll' : 'totp';
             const normalized = code.replace(/\s+/g, '');
             if (!/^\d{6}$/.test(normalized)) {
-                setState({ step: 'totp', error: 'invalidCode' });
+                setState({ step, error: 'invalidCode' });
                 return null;
             }
             const seq = ++opSeq;
-            setState({ step: 'totp', busy: true, error: null });
+            setState({ step, busy: true, error: null });
             try {
-                const user = await challenge.resolve(normalized);
-                if (seq !== opSeq) {
-                    await safeSignOut();
-                    return null;
+                let user;
+                if (enrollment) {
+                    user = await enrollment.finish(normalized);
+                    if (seq !== opSeq) {
+                        await safeSignOut();
+                        return null;
+                    }
+                    pendingEnroll = null;
+                    // Refresh token immediately after enrollment so sign_in_second_factor='totp' is present.
+                    await user.getIdToken(true);
                 }
-                pendingTotp = null;
+                else {
+                    user = await challenge.resolve(normalized);
+                    if (seq !== opSeq) {
+                        await safeSignOut();
+                        return null;
+                    }
+                    pendingTotp = null;
+                }
                 const session = await acceptUser(user, false);
                 if (seq !== opSeq) {
                     await safeSignOut();
@@ -432,10 +475,10 @@ export function makeIdentityLogin(cfg, driver, deps = {}) {
                     await safeSignOut();
                     if (seq !== opSeq)
                         return null;
-                    setState({ step: 'credentials', busy: false, error: 'invalidCredentials', session: null });
+                    setState({ step: 'credentials', busy: false, error: 'invalidCredentials', session: null, totpEnroll: null });
                     return null;
                 }
-                setState({ step: 'credentials', busy: false, error: null, session });
+                setState({ step: 'credentials', busy: false, error: null, session, totpEnroll: null });
                 return session;
             }
             catch (err) {
@@ -444,7 +487,8 @@ export function makeIdentityLogin(cfg, driver, deps = {}) {
                 const codeStr = errorCodeOf(err);
                 if (TOTP_SESSION_EXPIRED_CODES.has(codeStr)) {
                     pendingTotp = null;
-                    setState({ step: 'credentials', busy: false, error: 'unknown' });
+                    pendingEnroll = null;
+                    setState({ step: 'credentials', busy: false, error: 'unknown', totpEnroll: null });
                     return null;
                 }
                 setState({ busy: false, error: mapIdentityError(err, 'totp') });
@@ -481,14 +525,19 @@ export function makeIdentityLogin(cfg, driver, deps = {}) {
                 return;
             opSeq++;
             pendingTotp = null;
-            setState({ step: 'reset', error: null });
+            pendingEnroll = null;
+            setState({ step: 'reset', error: null, totpEnroll: null });
         },
         back() {
             if (state.busy)
                 return;
+            const hadEnroll = pendingEnroll !== null;
             opSeq++;
             pendingTotp = null;
-            setState({ step: 'credentials', error: null });
+            pendingEnroll = null;
+            setState({ step: 'credentials', error: null, totpEnroll: null });
+            if (hadEnroll)
+                void safeSignOut();
         },
         /** current session, or null once the 8 h interactive session limit has elapsed (pure read; idToken()/init() perform sign-out) */
         current() {
