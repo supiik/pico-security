@@ -501,3 +501,135 @@ describe('makeIdentityLogin (frontend controller)', () => {
     expect(onLogout).toHaveBeenCalledTimes(1)
   })
 })
+
+describe('first-time TOTP MFA enrollment', () => {
+  function enrollHarness(opts: {
+    noMfaClaims?: Record<string, unknown>
+    postEnrollClaims?: Record<string, unknown>
+    startTotpEnroll?: (user: IdentityUser) => Promise<{ otpauthUri: string; secretKey: string; finish: (code: string) => Promise<IdentityUser> }>
+  } = {}) {
+    const signOut = vi.fn(async () => { currentUser = null })
+    let enrolled = false
+    let refreshedAfterEnroll = false
+    let currentUser: IdentityUser | null = null
+    const user: IdentityUser = {
+      getIdToken: vi.fn(async (force?: boolean) => {
+        if (force && enrolled) refreshedAfterEnroll = true
+        if (refreshedAfterEnroll) return jwt(opts.postEnrollClaims ?? goodClaims())
+        return jwt(opts.noMfaClaims ?? goodClaims({ firebase: { tenant: TENANT, sign_in_provider: 'password' } }))
+      }),
+    }
+    const finish = vi.fn(async (_code: string) => {
+      enrolled = true
+      return user
+    })
+    const startTotpEnroll = vi.fn(opts.startTotpEnroll ?? (async () => ({
+      otpauthUri: 'otpauth://totp/Pico%20Aquatic:op%40example.test?secret=ABCDEF&issuer=Pico%20Aquatic',
+      secretKey: 'ABCDEF',
+      finish,
+    })))
+    const driver: IdentityDriver = {
+      signIn: async () => {
+        currentUser = user
+        return { kind: 'signedIn', user }
+      },
+      startTotpEnroll,
+      sendPasswordReset: async () => {},
+      ready: async () => currentUser,
+      currentUser: () => currentUser,
+      signOut,
+    }
+    const login = makeIdentityLogin(
+      { tenantId: TENANT, allowedGroups: ['aquarium'] },
+      driver,
+      { now: () => NOW_MS },
+    )
+    return { login, signOut, startTotpEnroll, finish, user }
+  }
+
+  it('enrolls TOTP when only MFA is missing, refreshes token, and enforces requireMfa', async () => {
+    const h = enrollHarness()
+    expect(await h.login.submitCredentials('op@example.test', 'strong-pass-1234!')).toBeNull()
+    expect(h.login.state()).toMatchObject({
+      step: 'totpEnroll',
+      busy: false,
+      error: null,
+      session: null,
+      totpEnroll: {
+        otpauthUri: 'otpauth://totp/Pico%20Aquatic:op%40example.test?secret=ABCDEF&issuer=Pico%20Aquatic',
+        secretKey: 'ABCDEF',
+      },
+    })
+    const session = await h.login.submitTotp('123 456')
+    expect(h.finish).toHaveBeenCalledWith('123456')
+    expect(h.user.getIdToken).toHaveBeenCalledWith(true)
+    expect(session?.sub).toBe('op-1')
+    expect(h.login.state().totpEnroll).toBeNull()
+  })
+
+  it('refuses enrollment and signs out when groups or tenant are invalid', async () => {
+    const h = enrollHarness({
+      noMfaClaims: goodClaims({ groups: [], firebase: { tenant: TENANT, sign_in_provider: 'password' } }),
+    })
+    expect(await h.login.submitCredentials('op@example.test', 'strong-pass-1234!')).toBeNull()
+    expect(h.startTotpEnroll).not.toHaveBeenCalled()
+    expect(h.signOut).toHaveBeenCalledTimes(1)
+    expect(h.login.state()).toMatchObject({ step: 'credentials', error: 'invalidCredentials', session: null, totpEnroll: null })
+  })
+
+  it('signs out if post-enrollment token still lacks MFA claim', async () => {
+    const h = enrollHarness({
+      postEnrollClaims: goodClaims({ firebase: { tenant: TENANT, sign_in_provider: 'password' } }),
+    })
+    await h.login.submitCredentials('op@example.test', 'strong-pass-1234!')
+    expect(await h.login.submitTotp('123456')).toBeNull()
+    expect(h.signOut).toHaveBeenCalledTimes(1)
+    expect(h.login.state()).toMatchObject({ step: 'credentials', error: 'invalidCredentials', session: null, totpEnroll: null })
+  })
+
+  it('keeps enrollment state on invalid code and signs out on startTotpEnroll error or requires-recent-login', async () => {
+    const hRetry = enrollHarness({
+      startTotpEnroll: async () => ({
+        otpauthUri: 'otpauth://totp/x',
+        secretKey: 'SECRET',
+        finish: async () => { throw { code: 'auth/invalid-verification-code' } },
+      }),
+    })
+    await hRetry.login.submitCredentials('op@example.test', 'strong-pass-1234!')
+    expect(await hRetry.login.submitTotp('000000')).toBeNull()
+    expect(hRetry.login.state()).toMatchObject({ step: 'totpEnroll', error: 'invalidCode' })
+    expect(hRetry.signOut).not.toHaveBeenCalled()
+
+    const hStartErr = enrollHarness({
+      startTotpEnroll: async () => { throw { code: 'auth/unverified-email' } },
+    })
+    await hStartErr.login.submitCredentials('op@example.test', 'strong-pass-1234!')
+    expect(hStartErr.signOut).toHaveBeenCalledTimes(1)
+    expect(hStartErr.login.state()).toMatchObject({ step: 'credentials', totpEnroll: null })
+
+    const hExpired = enrollHarness({
+      startTotpEnroll: async () => ({
+        otpauthUri: 'otpauth://totp/x',
+        secretKey: 'SECRET',
+        finish: async () => { throw { code: 'auth/requires-recent-login' } },
+      }),
+    })
+    await hExpired.login.submitCredentials('op@example.test', 'strong-pass-1234!')
+    await hExpired.login.submitTotp('123456')
+    expect(hExpired.signOut).toHaveBeenCalledTimes(1)
+    expect(hExpired.login.state()).toMatchObject({ step: 'credentials', error: 'unknown', totpEnroll: null })
+
+    // back() and forgot() sign out active enrollment
+    const hBack = enrollHarness()
+    await hBack.login.submitCredentials('op@example.test', 'strong-pass-1234!')
+    hBack.login.back()
+    expect(hBack.login.state()).toMatchObject({ step: 'credentials', totpEnroll: null })
+    expect(hBack.signOut).toHaveBeenCalledTimes(1)
+
+    const hForgot = enrollHarness()
+    await hForgot.login.submitCredentials('op@example.test', 'strong-pass-1234!')
+    hForgot.login.forgot()
+    expect(hForgot.login.state()).toMatchObject({ step: 'reset', totpEnroll: null })
+    expect(hForgot.signOut).toHaveBeenCalledTimes(1)
+  })
+})

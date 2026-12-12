@@ -107,7 +107,7 @@ export function makeFirebaseDriver(cfg) {
             const mfaUser = multiFactor(fbUser);
             const session = await mfaUser.getSession();
             const secret = await TotpMultiFactorGenerator.generateSecret(session);
-            const otpauthUri = secret.generateQrCodeUrl(fbUser.email || fbUser.uid, issuer);
+            const otpauthUri = secret.generateQrCodeUrl(encodeURIComponent(fbUser.email || fbUser.uid), encodeURIComponent(issuer));
             return {
                 otpauthUri,
                 secretKey: secret.secretKey,
