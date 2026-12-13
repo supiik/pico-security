@@ -7,11 +7,13 @@ import {
   browserSessionPersistence,
   getAuth,
   getMultiFactorResolver,
+  GoogleAuthProvider,
   initializeAuth,
   multiFactor,
   sendPasswordResetEmail,
   setPersistence,
   signInWithEmailAndPassword,
+  signInWithPopup,
   signOut,
   TotpMultiFactorGenerator,
 } from 'firebase/auth'
@@ -107,6 +109,31 @@ export function makeFirebaseDriver(cfg: FirebaseIdentityConfig): IdentityDriver 
     return auth
   }
 
+  async function handleOutcome(a: Auth, fn: () => Promise<{ user: User }>): Promise<SignInOutcome> {
+    try {
+      const cred = await fn()
+      return { kind: 'signedIn', user: cred.user }
+    } catch (err) {
+      const code = (err as { code?: unknown } | null | undefined)?.code
+      if (code !== 'auth/multi-factor-auth-required') throw err
+      const resolver = getMultiFactorResolver(a, err as MultiFactorError)
+      const totpHint = resolver.hints.find((h) => h.factorId === TotpMultiFactorGenerator.FACTOR_ID)
+      if (!totpHint) {
+        throw Object.assign(new Error('TOTP second factor is required'), { code: 'auth/unsupported-second-factor' })
+      }
+      return {
+        kind: 'mfaRequired',
+        totp: {
+          async resolve(totpCode: string) {
+            const assertion = TotpMultiFactorGenerator.assertionForSignIn(totpHint.uid, totpCode)
+            const cred = await resolver.resolveSignIn(assertion)
+            return cred.user
+          },
+        },
+      }
+    }
+  }
+
   return {
     async ready() {
       const a = await prepare()
@@ -120,28 +147,14 @@ export function makeFirebaseDriver(cfg: FirebaseIdentityConfig): IdentityDriver 
 
     async signIn(email: string, password: string): Promise<SignInOutcome> {
       const a = await prepare()
-      try {
-        const cred = await signInWithEmailAndPassword(a, email, password)
-        return { kind: 'signedIn', user: cred.user }
-      } catch (err) {
-        const code = (err as { code?: unknown } | null | undefined)?.code
-        if (code !== 'auth/multi-factor-auth-required') throw err
-        const resolver = getMultiFactorResolver(a, err as MultiFactorError)
-        const totpHint = resolver.hints.find((h) => h.factorId === TotpMultiFactorGenerator.FACTOR_ID)
-        if (!totpHint) {
-          throw Object.assign(new Error('TOTP second factor is required'), { code: 'auth/unsupported-second-factor' })
-        }
-        return {
-          kind: 'mfaRequired',
-          totp: {
-            async resolve(totpCode: string) {
-              const assertion = TotpMultiFactorGenerator.assertionForSignIn(totpHint.uid, totpCode)
-              const cred = await resolver.resolveSignIn(assertion)
-              return cred.user
-            },
-          },
-        }
-      }
+      return handleOutcome(a, () => signInWithEmailAndPassword(a, email, password))
+    },
+
+    async signInWithGoogle(): Promise<SignInOutcome> {
+      const a = await prepare()
+      const provider = new GoogleAuthProvider()
+      provider.setCustomParameters({ prompt: 'select_account' })
+      return handleOutcome(a, () => signInWithPopup(a, provider))
     },
 
     async startTotpEnroll(user, issuer = 'Pico Aquatic'): Promise<TotpEnrollment> {

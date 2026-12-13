@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
   CLOCK_SKEW_S,
+  GOOGLE_PROVIDER,
   MAX_SESSION_S,
   MAX_TOKEN_AGE_S,
   TOKEN_REFRESH_MARGIN_S,
@@ -631,5 +632,57 @@ describe('first-time TOTP MFA enrollment', () => {
     hForgot.login.forgot()
     expect(hForgot.login.state()).toMatchObject({ step: 'reset', totpEnroll: null })
     expect(hForgot.signOut).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('Google SSO and trustedMfaProviders', () => {
+  it('accepts google.com provider without TOTP when trusted, still rejects password and untrusted configs', () => {
+    const googleClaims = goodClaims({ firebase: { tenant: TENANT, sign_in_provider: GOOGLE_PROVIDER } })
+    const passwordClaims = goodClaims({ firebase: { tenant: TENANT, sign_in_provider: 'password' } })
+    const trustedPolicy: IdentityPolicy = { tenantId: TENANT, allowedGroups: ['*'], trustedMfaProviders: [GOOGLE_PROVIDER] }
+
+    expect(validateIdentityClaims(googleClaims, trustedPolicy, NOW_MS)).toMatchObject({ ok: true })
+    expect(validateIdentityClaims(passwordClaims, trustedPolicy, NOW_MS)).toEqual({ ok: false, reason: 'no_mfa' })
+    expect(validateIdentityClaims(googleClaims, { tenantId: TENANT, allowedGroups: ['*'] }, NOW_MS)).toEqual({
+      ok: false,
+      reason: 'no_mfa',
+    })
+  })
+
+  it('signs in with Google SSO and silently ignores popup cancellation', async () => {
+    const googleToken = jwt(goodClaims({ firebase: { tenant: TENANT, sign_in_provider: GOOGLE_PROVIDER } }))
+    const user: IdentityUser = { getIdToken: vi.fn(async () => googleToken) }
+    const signOut = vi.fn(async () => {})
+    let current: IdentityUser | null = null
+    const driver: IdentityDriver = {
+      signIn: async () => { current = user; return { kind: 'signedIn', user } },
+      signInWithGoogle: async () => { current = user; return { kind: 'signedIn', user } },
+      sendPasswordReset: async () => {},
+      ready: async () => null,
+      currentUser: () => current,
+      signOut,
+    }
+    const login = makeIdentityLogin(
+      { tenantId: TENANT, allowedGroups: ['*'], trustedMfaProviders: [GOOGLE_PROVIDER] },
+      driver,
+      { now: () => NOW_MS },
+    )
+    const session = await login.submitGoogle()
+    expect(session?.sub).toBeTruthy()
+    expect(login.state()).toMatchObject({ step: 'credentials', busy: false, error: null })
+    expect(signOut).not.toHaveBeenCalled()
+
+    const cancelDriver: IdentityDriver = {
+      ...driver,
+      currentUser: () => null,
+      signInWithGoogle: async () => { throw { code: 'auth/popup-closed-by-user' } },
+    }
+    const cancelLogin = makeIdentityLogin(
+      { tenantId: TENANT, allowedGroups: ['*'], trustedMfaProviders: [GOOGLE_PROVIDER] },
+      cancelDriver,
+      { now: () => NOW_MS },
+    )
+    expect(await cancelLogin.submitGoogle()).toBeNull()
+    expect(cancelLogin.state()).toMatchObject({ step: 'credentials', busy: false, error: null })
   })
 })

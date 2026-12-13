@@ -2,7 +2,7 @@
 // Separate subpath export so backend/AWS consumers of @supiik/pico-security never import the Firebase Web SDK.
 // Persistence is pinned to browserSessionPersistence (tab sessionStorage, matching oidc.ts).
 import { getApps, initializeApp } from 'firebase/app';
-import { browserSessionPersistence, getAuth, getMultiFactorResolver, initializeAuth, multiFactor, sendPasswordResetEmail, setPersistence, signInWithEmailAndPassword, signOut, TotpMultiFactorGenerator, } from 'firebase/auth';
+import { browserSessionPersistence, getAuth, getMultiFactorResolver, GoogleAuthProvider, initializeAuth, multiFactor, sendPasswordResetEmail, setPersistence, signInWithEmailAndPassword, signInWithPopup, signOut, TotpMultiFactorGenerator, } from 'firebase/auth';
 import { makeIdentityLogin } from "./identity.js";
 const APP_NAME_RE = /^[a-z][a-z0-9-]{0,30}$/;
 function getOrCreateApp(cfg, appName) {
@@ -66,6 +66,32 @@ export function makeFirebaseDriver(cfg) {
         auth.tenantId = tenantId;
         return auth;
     }
+    async function handleOutcome(a, fn) {
+        try {
+            const cred = await fn();
+            return { kind: 'signedIn', user: cred.user };
+        }
+        catch (err) {
+            const code = err?.code;
+            if (code !== 'auth/multi-factor-auth-required')
+                throw err;
+            const resolver = getMultiFactorResolver(a, err);
+            const totpHint = resolver.hints.find((h) => h.factorId === TotpMultiFactorGenerator.FACTOR_ID);
+            if (!totpHint) {
+                throw Object.assign(new Error('TOTP second factor is required'), { code: 'auth/unsupported-second-factor' });
+            }
+            return {
+                kind: 'mfaRequired',
+                totp: {
+                    async resolve(totpCode) {
+                        const assertion = TotpMultiFactorGenerator.assertionForSignIn(totpHint.uid, totpCode);
+                        const cred = await resolver.resolveSignIn(assertion);
+                        return cred.user;
+                    },
+                },
+            };
+        }
+    }
     return {
         async ready() {
             const a = await prepare();
@@ -77,30 +103,13 @@ export function makeFirebaseDriver(cfg) {
         },
         async signIn(email, password) {
             const a = await prepare();
-            try {
-                const cred = await signInWithEmailAndPassword(a, email, password);
-                return { kind: 'signedIn', user: cred.user };
-            }
-            catch (err) {
-                const code = err?.code;
-                if (code !== 'auth/multi-factor-auth-required')
-                    throw err;
-                const resolver = getMultiFactorResolver(a, err);
-                const totpHint = resolver.hints.find((h) => h.factorId === TotpMultiFactorGenerator.FACTOR_ID);
-                if (!totpHint) {
-                    throw Object.assign(new Error('TOTP second factor is required'), { code: 'auth/unsupported-second-factor' });
-                }
-                return {
-                    kind: 'mfaRequired',
-                    totp: {
-                        async resolve(totpCode) {
-                            const assertion = TotpMultiFactorGenerator.assertionForSignIn(totpHint.uid, totpCode);
-                            const cred = await resolver.resolveSignIn(assertion);
-                            return cred.user;
-                        },
-                    },
-                };
-            }
+            return handleOutcome(a, () => signInWithEmailAndPassword(a, email, password));
+        },
+        async signInWithGoogle() {
+            const a = await prepare();
+            const provider = new GoogleAuthProvider();
+            provider.setCustomParameters({ prompt: 'select_account' });
+            return handleOutcome(a, () => signInWithPopup(a, provider));
         },
         async startTotpEnroll(user, issuer = 'Pico Aquatic') {
             const fbUser = user;

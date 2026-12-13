@@ -24,6 +24,8 @@ export const MAX_SESSION_S = 8 * 60 * 60;
 export const CLOCK_SKEW_S = 60;
 /** second-factor identifier issued by Identity Platform for TOTP */
 export const TOTP_FACTOR = 'totp';
+/** federated sign-in provider identifier for Google SSO */
+export const GOOGLE_PROVIDER = 'google.com';
 /** limits may only be tightened: values above the production maximum would weaken the 15 min / 8 h rules */
 function assertLimit(value, max, name) {
     if (!Number.isFinite(value) || value <= 0)
@@ -40,6 +42,9 @@ function normalizePolicy(policy) {
         tenantId,
         allowedGroups: policy.allowedGroups,
         requireMfa: policy.requireMfa !== false,
+        trustedMfaProviders: policy.trustedMfaProviders
+            ? policy.trustedMfaProviders.map((x) => x.trim()).filter(Boolean)
+            : [],
         maxTokenAgeS: assertLimit(policy.maxTokenAgeS ?? MAX_TOKEN_AGE_S, MAX_TOKEN_AGE_S, 'maxTokenAgeS'),
         maxSessionS: assertLimit(policy.maxSessionS ?? MAX_SESSION_S, MAX_SESSION_S, 'maxSessionS'),
     };
@@ -60,6 +65,8 @@ const CREDENTIAL_ERROR_CODES = new Set([
     'auth/wrong-password',
     'auth/invalid-email',
     'auth/user-disabled',
+    'auth/admin-restricted-operation',
+    'auth/account-exists-with-different-credential',
     // Returning a distinct message for weak passwords on sign-in would confirm that the account and password exist.
     'auth/password-does-not-meet-requirements',
     'auth/weak-password',
@@ -83,6 +90,10 @@ const RESET_SILENT_CODES = new Set([
     'auth/user-not-found',
     'auth/invalid-email',
     'auth/user-disabled',
+]);
+const POPUP_CANCELLED_CODES = new Set([
+    'auth/popup-closed-by-user',
+    'auth/cancelled-popup-request',
 ]);
 /** maps Firebase Auth errors to coarse LoginShell error codes; never exposes raw server messages */
 export function mapIdentityError(err, context) {
@@ -115,7 +126,9 @@ export function validateIdentityClaims(claims, policy, nowMs = Date.now(), opts 
     const fb = typeof claims.firebase === 'object' && claims.firebase !== null
         ? claims.firebase
         : null;
-    if (p.requireMfa && fb?.sign_in_second_factor !== TOTP_FACTOR) {
+    const signInProvider = typeof fb?.sign_in_provider === 'string' ? fb.sign_in_provider : '';
+    const trustedProvider = signInProvider.length > 0 && p.trustedMfaProviders.includes(signInProvider);
+    if (p.requireMfa && fb?.sign_in_second_factor !== TOTP_FACTOR && !trustedProvider) {
         return { ok: false, reason: 'no_mfa' };
     }
     if (fb?.tenant !== p.tenantId) {
@@ -436,6 +449,86 @@ export function makeIdentityLogin(cfg, driver, deps = {}) {
                     await safeSignOut();
                 if (seq !== opSeq)
                     return null;
+                setState({ step: 'credentials', busy: false, error: mapIdentityError(err, 'credentials'), session: null, totpEnroll: null });
+                return null;
+            }
+        },
+        async submitGoogle() {
+            if (state.busy || !driver.signInWithGoogle)
+                return null;
+            const mustSignOut = state.session !== null || pendingEnroll !== null || driver.currentUser() !== null;
+            const seq = ++opSeq;
+            pendingTotp = null;
+            pendingEnroll = null;
+            refreshing = null;
+            setState({ step: 'credentials', busy: true, error: null, session: null, totpEnroll: null });
+            let signedInFirstFactor = false;
+            try {
+                if (mustSignOut)
+                    await safeSignOut();
+                if (seq !== opSeq)
+                    return null;
+                const outcome = await driver.signInWithGoogle();
+                if (seq !== opSeq) {
+                    if (outcome.kind === 'signedIn')
+                        await safeSignOut();
+                    return null;
+                }
+                if (outcome.kind === 'mfaRequired') {
+                    pendingTotp = outcome.totp;
+                    setState({ step: 'totp', busy: false, error: null });
+                    return null;
+                }
+                signedInFirstFactor = true;
+                const session = await acceptUser(outcome.user, false);
+                if (seq !== opSeq) {
+                    await safeSignOut();
+                    return null;
+                }
+                if (!session) {
+                    if (policy.requireMfa && driver.startTotpEnroll) {
+                        let rawToken = '';
+                        try {
+                            rawToken = await outcome.user.getIdToken(false);
+                        }
+                        catch { /* fall through to sign-out */ }
+                        const strictCheck = rawToken ? parseIdentitySession(rawToken, policy, now()) : null;
+                        const noMfaCheck = rawToken ? parseIdentitySession(rawToken, { ...policy, requireMfa: false }, now()) : null;
+                        if (strictCheck && !('session' in strictCheck) && strictCheck.reason === 'no_mfa' && noMfaCheck && 'session' in noMfaCheck) {
+                            const enrollment = await driver.startTotpEnroll(outcome.user);
+                            if (seq !== opSeq) {
+                                await safeSignOut();
+                                return null;
+                            }
+                            pendingEnroll = enrollment;
+                            setState({
+                                step: 'totpEnroll',
+                                busy: false,
+                                error: null,
+                                session: null,
+                                totpEnroll: { otpauthUri: enrollment.otpauthUri, secretKey: enrollment.secretKey },
+                            });
+                            return null;
+                        }
+                    }
+                    await safeSignOut();
+                    if (seq !== opSeq)
+                        return null;
+                    setState({ step: 'credentials', busy: false, error: 'invalidCredentials', session: null, totpEnroll: null });
+                    return null;
+                }
+                setState({ step: 'credentials', busy: false, error: null, session, totpEnroll: null });
+                return session;
+            }
+            catch (err) {
+                if (signedInFirstFactor)
+                    await safeSignOut();
+                if (seq !== opSeq)
+                    return null;
+                if (POPUP_CANCELLED_CODES.has(errorCodeOf(err))) {
+                    setState({ step: 'credentials', busy: false, error: null, session: null, totpEnroll: null });
+                    return null;
+                }
                 setState({ step: 'credentials', busy: false, error: mapIdentityError(err, 'credentials'), session: null, totpEnroll: null });
                 return null;
             }
