@@ -3,7 +3,8 @@
 // services importing makeIdentityVerifier never pull the Firebase Web SDK.
 //
 // Security rules enforced on both client and backend (aquarium/CLAUDE.md, infra/gcp/README.md):
-//   - mandatory TOTP second factor (firebase.sign_in_second_factor === 'totp')
+//   - mandatory TOTP second factor (firebase.sign_in_second_factor === 'totp'), unless signed in via an explicitly
+//     trusted federated provider in trustedMfaProviders (e.g. 'google.com') with email_verified === true
 //   - strict tenant match (firebase.tenant === tenantId; rejects project-level and cross-tenant tokens)
 //   - per-app group authorization via canOpen(allowedGroups, groups) from apps.ts
 //   - ID token max age 15 min from iat (client forces refresh at 14 min; backend rejects > 15 min)
@@ -34,17 +35,24 @@ function assertLimit(value, max, name) {
         throw new Error(`Invalid ${name}: must not exceed ${max}`);
     return value;
 }
+const NON_FEDERATED_PROVIDERS = new Set(['password', 'anonymous', 'phone', 'custom']);
 function normalizePolicy(policy) {
     const tenantId = policy.tenantId.trim();
     if (!tenantId)
         throw new Error('IdentityPolicy: tenantId must be non-empty');
+    const trustedMfaProviders = policy.trustedMfaProviders
+        ? policy.trustedMfaProviders.map((x) => x.trim()).filter(Boolean)
+        : [];
+    for (const provider of trustedMfaProviders) {
+        if (NON_FEDERATED_PROVIDERS.has(provider)) {
+            throw new Error(`IdentityPolicy: non-federated provider "${provider}" cannot bypass TOTP MFA`);
+        }
+    }
     return {
         tenantId,
         allowedGroups: policy.allowedGroups,
         requireMfa: policy.requireMfa !== false,
-        trustedMfaProviders: policy.trustedMfaProviders
-            ? policy.trustedMfaProviders.map((x) => x.trim()).filter(Boolean)
-            : [],
+        trustedMfaProviders,
         maxTokenAgeS: assertLimit(policy.maxTokenAgeS ?? MAX_TOKEN_AGE_S, MAX_TOKEN_AGE_S, 'maxTokenAgeS'),
         maxSessionS: assertLimit(policy.maxSessionS ?? MAX_SESSION_S, MAX_SESSION_S, 'maxSessionS'),
     };
@@ -127,9 +135,13 @@ export function validateIdentityClaims(claims, policy, nowMs = Date.now(), opts 
         ? claims.firebase
         : null;
     const signInProvider = typeof fb?.sign_in_provider === 'string' ? fb.sign_in_provider : '';
-    const trustedProvider = signInProvider.length > 0 && p.trustedMfaProviders.includes(signInProvider);
-    if (p.requireMfa && fb?.sign_in_second_factor !== TOTP_FACTOR && !trustedProvider) {
-        return { ok: false, reason: 'no_mfa' };
+    if (p.requireMfa && fb?.sign_in_second_factor !== TOTP_FACTOR) {
+        if (!signInProvider || !p.trustedMfaProviders.includes(signInProvider)) {
+            return { ok: false, reason: 'no_mfa' };
+        }
+        if (claims.email_verified !== true) {
+            return { ok: false, reason: 'email_not_verified' };
+        }
     }
     if (fb?.tenant !== p.tenantId) {
         return { ok: false, reason: 'wrong_tenant' };

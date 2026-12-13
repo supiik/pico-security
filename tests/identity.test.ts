@@ -636,21 +636,30 @@ describe('first-time TOTP MFA enrollment', () => {
 })
 
 describe('Google SSO and trustedMfaProviders', () => {
-  it('accepts google.com provider without TOTP when trusted, still rejects password and untrusted configs', () => {
-    const googleClaims = goodClaims({ firebase: { tenant: TENANT, sign_in_provider: GOOGLE_PROVIDER } })
-    const passwordClaims = goodClaims({ firebase: { tenant: TENANT, sign_in_provider: 'password' } })
+  it('accepts google.com provider without TOTP when trusted and email is verified', () => {
+    const googleClaims = goodClaims({ email_verified: true, firebase: { tenant: TENANT, sign_in_provider: GOOGLE_PROVIDER } })
+    const unverifiedGoogle = goodClaims({ email_verified: false, firebase: { tenant: TENANT, sign_in_provider: GOOGLE_PROVIDER } })
+    const missingVerifiedGoogle = goodClaims({ firebase: { tenant: TENANT, sign_in_provider: GOOGLE_PROVIDER } })
+    const passwordClaims = goodClaims({ email_verified: true, firebase: { tenant: TENANT, sign_in_provider: 'password' } })
     const trustedPolicy: IdentityPolicy = { tenantId: TENANT, allowedGroups: ['*'], trustedMfaProviders: [GOOGLE_PROVIDER] }
 
     expect(validateIdentityClaims(googleClaims, trustedPolicy, NOW_MS)).toMatchObject({ ok: true })
+    expect(validateIdentityClaims(unverifiedGoogle, trustedPolicy, NOW_MS)).toEqual({ ok: false, reason: 'email_not_verified' })
+    expect(validateIdentityClaims(missingVerifiedGoogle, trustedPolicy, NOW_MS)).toEqual({ ok: false, reason: 'email_not_verified' })
     expect(validateIdentityClaims(passwordClaims, trustedPolicy, NOW_MS)).toEqual({ ok: false, reason: 'no_mfa' })
     expect(validateIdentityClaims(googleClaims, { tenantId: TENANT, allowedGroups: ['*'] }, NOW_MS)).toEqual({
       ok: false,
       reason: 'no_mfa',
     })
+    expect(() => validateIdentityClaims(passwordClaims, {
+      tenantId: TENANT,
+      allowedGroups: ['*'],
+      trustedMfaProviders: ['password'],
+    }, NOW_MS)).toThrow(/non-federated provider/)
   })
 
-  it('signs in with Google SSO and silently ignores popup cancellation', async () => {
-    const googleToken = jwt(goodClaims({ firebase: { tenant: TENANT, sign_in_provider: GOOGLE_PROVIDER } }))
+  it('signs in with Google SSO, signs out on rejected claims, and silently ignores popup cancellation', async () => {
+    const googleToken = jwt(goodClaims({ email_verified: true, firebase: { tenant: TENANT, sign_in_provider: GOOGLE_PROVIDER } }))
     const user: IdentityUser = { getIdToken: vi.fn(async () => googleToken) }
     const signOut = vi.fn(async () => {})
     let current: IdentityUser | null = null
@@ -671,6 +680,23 @@ describe('Google SSO and trustedMfaProviders', () => {
     expect(session?.sub).toBeTruthy()
     expect(login.state()).toMatchObject({ step: 'credentials', busy: false, error: null })
     expect(signOut).not.toHaveBeenCalled()
+
+    const badToken = jwt(goodClaims({ email_verified: false, firebase: { tenant: TENANT, sign_in_provider: GOOGLE_PROVIDER } }))
+    const badUser: IdentityUser = { getIdToken: vi.fn(async () => badToken) }
+    const badSignOut = vi.fn(async () => {})
+    const badLogin = makeIdentityLogin(
+      { tenantId: TENANT, allowedGroups: ['*'], trustedMfaProviders: [GOOGLE_PROVIDER] },
+      {
+        ...driver,
+        currentUser: () => null,
+        signInWithGoogle: async () => ({ kind: 'signedIn', user: badUser }),
+        signOut: badSignOut,
+      },
+      { now: () => NOW_MS },
+    )
+    expect(await badLogin.submitGoogle()).toBeNull()
+    expect(badSignOut).toHaveBeenCalledTimes(1)
+    expect(badLogin.state()).toMatchObject({ step: 'credentials', busy: false, error: 'invalidCredentials' })
 
     const cancelDriver: IdentityDriver = {
       ...driver,
