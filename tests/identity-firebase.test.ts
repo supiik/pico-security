@@ -32,6 +32,7 @@ vi.mock('firebase/app', () => ({
 }))
 
 vi.mock('firebase/auth', () => ({
+  browserPopupRedirectResolver: { type: 'POPUP_REDIRECT' },
   browserSessionPersistence: { type: 'SESSION' },
   initializeAuth: state.initializeAuth,
   getAuth: state.getAuth,
@@ -72,7 +73,10 @@ describe('makeFirebaseDriver', () => {
     })
 
     const driver = makeFirebaseDriver({ apiKey: 'key-1', authDomain: 'app.example', tenantId: 'Operators-sca79', appName: 'operator' })
-    expect(state.initializeAuth).toHaveBeenCalledWith(expect.objectContaining({ name: 'operator' }), { persistence: { type: 'SESSION' } })
+    expect(state.initializeAuth).toHaveBeenCalledWith(expect.objectContaining({ name: 'operator' }), {
+      persistence: { type: 'SESSION' },
+      popupRedirectResolver: { type: 'POPUP_REDIRECT' },
+    })
     expect(state.authInstance.tenantId).toBe('Operators-sca79')
 
     const outcome = await driver.signIn('op@example.test', 'secret')

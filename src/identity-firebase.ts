@@ -4,6 +4,7 @@
 import { getApps, initializeApp } from 'firebase/app'
 import type { FirebaseApp } from 'firebase/app'
 import {
+  browserPopupRedirectResolver,
   browserSessionPersistence,
   getAuth,
   getMultiFactorResolver,
@@ -64,7 +65,10 @@ function getOrCreateApp(cfg: FirebaseIdentityConfig, appName: string): { app: Fi
 function initSessionAuth(app: FirebaseApp, created: boolean): { auth: Auth; ensurePersistence: () => Promise<void> } {
   if (created) {
     try {
-      const auth = initializeAuth(app, { persistence: browserSessionPersistence })
+      const auth = initializeAuth(app, {
+        persistence: browserSessionPersistence,
+        popupRedirectResolver: browserPopupRedirectResolver,
+      })
       return { auth, ensurePersistence: async () => {} }
     } catch { /* fall back to getAuth if Auth was already initialized on this app */ }
   }
@@ -154,7 +158,7 @@ export function makeFirebaseDriver(cfg: FirebaseIdentityConfig): IdentityDriver 
       const a = await prepare()
       const provider = new GoogleAuthProvider()
       provider.setCustomParameters({ prompt: 'select_account' })
-      return handleOutcome(a, () => signInWithPopup(a, provider))
+      return handleOutcome(a, () => signInWithPopup(a, provider, browserPopupRedirectResolver))
     },
 
     async startTotpEnroll(user, issuer = 'Pico Aquatic'): Promise<TotpEnrollment> {

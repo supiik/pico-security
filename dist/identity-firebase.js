@@ -2,7 +2,7 @@
 // Separate subpath export so backend/AWS consumers of @supiik/pico-security never import the Firebase Web SDK.
 // Persistence is pinned to browserSessionPersistence (tab sessionStorage, matching oidc.ts).
 import { getApps, initializeApp } from 'firebase/app';
-import { browserSessionPersistence, getAuth, getMultiFactorResolver, GoogleAuthProvider, initializeAuth, multiFactor, sendPasswordResetEmail, setPersistence, signInWithEmailAndPassword, signInWithPopup, signOut, TotpMultiFactorGenerator, } from 'firebase/auth';
+import { browserPopupRedirectResolver, browserSessionPersistence, getAuth, getMultiFactorResolver, GoogleAuthProvider, initializeAuth, multiFactor, sendPasswordResetEmail, setPersistence, signInWithEmailAndPassword, signInWithPopup, signOut, TotpMultiFactorGenerator, } from 'firebase/auth';
 import { makeIdentityLogin } from "./identity.js";
 const APP_NAME_RE = /^[a-z][a-z0-9-]{0,30}$/;
 function getOrCreateApp(cfg, appName) {
@@ -25,7 +25,10 @@ function getOrCreateApp(cfg, appName) {
 function initSessionAuth(app, created) {
     if (created) {
         try {
-            const auth = initializeAuth(app, { persistence: browserSessionPersistence });
+            const auth = initializeAuth(app, {
+                persistence: browserSessionPersistence,
+                popupRedirectResolver: browserPopupRedirectResolver,
+            });
             return { auth, ensurePersistence: async () => { } };
         }
         catch { /* fall back to getAuth if Auth was already initialized on this app */ }
@@ -109,7 +112,7 @@ export function makeFirebaseDriver(cfg) {
             const a = await prepare();
             const provider = new GoogleAuthProvider();
             provider.setCustomParameters({ prompt: 'select_account' });
-            return handleOutcome(a, () => signInWithPopup(a, provider));
+            return handleOutcome(a, () => signInWithPopup(a, provider, browserPopupRedirectResolver));
         },
         async startTotpEnroll(user, issuer = 'Pico Aquatic') {
             const fbUser = user;
