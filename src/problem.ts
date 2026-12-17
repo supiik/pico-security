@@ -62,14 +62,15 @@ function defaultType(status: number): string {
 
 /**
  * Builds an RFC 9457 ProblemDetail payload.
+ * Callers must sanitize `detail` so internal errors or PII are never leaked.
  */
-export function problemDetail(status: number, detailOrTitle: string, opts: ProblemOptions = {}): ProblemDetail {
+export function problemDetail(status: number, detail: string, opts: ProblemOptions = {}): ProblemDetail {
   const title = DEFAULT_TITLES[status] ?? 'Error'
   return {
     type: opts.type ?? defaultType(status),
     title,
     status,
-    detail: opts.detail ?? detailOrTitle,
+    detail: opts.detail ?? detail,
     ...(opts.instance ? { instance: opts.instance } : {}),
     ...(opts.traceId ? { traceId: opts.traceId } : {}),
     ...(opts.errors?.length ? { errors: opts.errors } : {}),
@@ -97,7 +98,7 @@ export function extractTraceId(headers?: Record<string, string | undefined>, req
       const key = k.toLowerCase()
       if (key === 'traceparent') {
         const parts = v.split('-')
-        if (parts[1] && /^[0-9a-f]{32}$/i.test(parts[1])) return parts[1].toLowerCase()
+        if (parts[1] && /^[0-9a-f]{32}$/i.test(parts[1]) && !/^0{32}$/.test(parts[1])) return parts[1].toLowerCase()
       }
       if (key === 'x-cloud-trace-context') {
         const id = v.split('/')[0]

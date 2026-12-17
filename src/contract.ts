@@ -215,10 +215,13 @@ export interface CustomerSearchInput {
 
 const SEARCH_EMAIL = /^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,63}$/
 
-/** Validates POST /v1/customers/search body; returns error string or normalized input. */
+/**
+ * Validates POST /v1/customers/search body; returns error string or normalized input.
+ * Callers must not log the returned email (PII).
+ */
 export function parseCustomerSearchInput(body: unknown): CustomerSearchInput | string {
   const b = (body ?? {}) as { email?: unknown }
   const email = typeof b.email === 'string' ? b.email.trim().toLowerCase() : ''
-  if (!SEARCH_EMAIL.test(email)) return 'Invalid email address.'
+  if (email.length > 254 || !SEARCH_EMAIL.test(email)) return 'Invalid email address.'
   return { email }
 }

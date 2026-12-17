@@ -20,7 +20,8 @@ export function parseIdempotencyKey(headers) {
     return null;
 }
 /**
- * In-memory idempotency store for tests and mock servers.
+ * In-memory idempotency store for tests and mock servers (unbounded; do not use for long-lived prod).
+ * Note: `body` may contain response payloads; avoid storing unnecessary PII.
  */
 export class MemoryIdempotencyStore {
     items = new Map();
@@ -29,5 +30,11 @@ export class MemoryIdempotencyStore {
     }
     async put(record) {
         this.items.set(record.key, record);
+    }
+    async putIfAbsent(record) {
+        if (this.items.has(record.key))
+            return false;
+        this.items.set(record.key, record);
+        return true;
     }
 }

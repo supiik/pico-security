@@ -8,12 +8,18 @@ export interface IdempotencyRecord {
   key: string
   status: number
   body: unknown
+  /** Optional SHA-256 fingerprint of the request payload to detect key reuse with different bodies. */
+  hash?: string
   createdAt: string
+  /** Optional ISO-8601 expiration timestamp for TTL cleanup. */
+  expiresAt?: string
 }
 
 export interface IdempotencyStore {
   get(key: string): Promise<IdempotencyRecord | undefined>
   put(record: IdempotencyRecord): Promise<void>
+  /** Atomically reserves a record only if the key does not exist (returns false on conflict). */
+  putIfAbsent(record: IdempotencyRecord): Promise<boolean>
 }
 
 /**
@@ -33,7 +39,8 @@ export function parseIdempotencyKey(headers?: Record<string, string | undefined>
 }
 
 /**
- * In-memory idempotency store for tests and mock servers.
+ * In-memory idempotency store for tests and mock servers (unbounded; do not use for long-lived prod).
+ * Note: `body` may contain response payloads; avoid storing unnecessary PII.
  */
 export class MemoryIdempotencyStore implements IdempotencyStore {
   private readonly items = new Map<string, IdempotencyRecord>()
@@ -44,5 +51,11 @@ export class MemoryIdempotencyStore implements IdempotencyStore {
 
   async put(record: IdempotencyRecord): Promise<void> {
     this.items.set(record.key, record)
+  }
+
+  async putIfAbsent(record: IdempotencyRecord): Promise<boolean> {
+    if (this.items.has(record.key)) return false
+    this.items.set(record.key, record)
+    return true
   }
 }

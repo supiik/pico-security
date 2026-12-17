@@ -32,6 +32,7 @@ describe('problem', () => {
     expect(extractTraceId({ 'X-Amzn-Trace-Id': 'Root=1-5e1b4151-5ac6c58f5ac6c58f5ac6c58f' })).toBe(
       '5e1b41515ac6c58f5ac6c58f5ac6c58f',
     )
+    expect(extractTraceId({ traceparent: '00-00000000000000000000000000000000-00f067aa0ba902b7-01' }, 'fallback')).toBe('fallback')
     expect(extractTraceId({}, 'req-42')).toBe('req-42')
   })
 })
@@ -77,16 +78,19 @@ describe('idempotency', () => {
     )
   })
 
-  it('stores and retrieves idempotency records in memory', async () => {
+  it('stores, reserves atomically with putIfAbsent, and retrieves idempotency records', async () => {
     const store = new MemoryIdempotencyStore()
-    await store.put({ key: 'k1', status: 201, body: { id: '1' }, createdAt: '2026-12-17T00:00:00Z' })
-    expect(await store.get('k1')).toMatchObject({ status: 201, body: { id: '1' } })
+    const rec = { key: 'k1', status: 201, body: { id: '1' }, hash: 'h1', createdAt: '2026-12-17T00:00:00Z' }
+    expect(await store.putIfAbsent(rec)).toBe(true)
+    expect(await store.putIfAbsent(rec)).toBe(false)
+    expect(await store.get('k1')).toMatchObject({ status: 201, body: { id: '1' }, hash: 'h1' })
   })
 })
 
 describe('parseCustomerSearchInput', () => {
-  it('normalizes valid email and rejects invalid', () => {
+  it('normalizes valid email and rejects invalid or overlong', () => {
     expect(parseCustomerSearchInput({ email: ' User@Example.SK ' })).toEqual({ email: 'user@example.sk' })
     expect(typeof parseCustomerSearchInput({ email: 'bad' })).toBe('string')
+    expect(typeof parseCustomerSearchInput({ email: `${'a'.repeat(250)}@b.sk` })).toBe('string')
   })
 })

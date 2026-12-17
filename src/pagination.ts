@@ -65,6 +65,7 @@ function fromBase64Url(encoded: string): string {
 
 /**
  * Encodes a cursor payload into an opaque URL-safe base64url token.
+ * Note: tokens are not signed or encrypted — never place PII or authorization data inside cursors.
  */
 export function encodeCursor(payload: unknown): string {
   return toBase64Url(JSON.stringify(payload))
