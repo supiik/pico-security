@@ -207,3 +207,18 @@ export interface ProductStats {
   /** voliteľné rozdelenie počtu aktívnych, napr. { 'rodinné licencie': 12, 'školy': 2 } */
   breakdown?: Record<string, number>
 }
+
+/** Input for POST /v1/customers/search (replaces PII in URL query parameters). */
+export interface CustomerSearchInput {
+  email: string
+}
+
+const SEARCH_EMAIL = /^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,63}$/
+
+/** Validates POST /v1/customers/search body; returns error string or normalized input. */
+export function parseCustomerSearchInput(body: unknown): CustomerSearchInput | string {
+  const b = (body ?? {}) as { email?: unknown }
+  const email = typeof b.email === 'string' ? b.email.trim().toLowerCase() : ''
+  if (!SEARCH_EMAIL.test(email)) return 'Invalid email address.'
+  return { email }
+}

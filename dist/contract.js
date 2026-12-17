@@ -55,3 +55,12 @@ export function parseIntakeInput(body) {
         return 'Neplatný telefón.';
     return { app, ref, path, name, email, ...(label ? { label } : {}), ...(contactName ? { contactName } : {}), ...(phone ? { phone } : {}) };
 }
+const SEARCH_EMAIL = /^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,63}$/;
+/** Validates POST /v1/customers/search body; returns error string or normalized input. */
+export function parseCustomerSearchInput(body) {
+    const b = (body ?? {});
+    const email = typeof b.email === 'string' ? b.email.trim().toLowerCase() : '';
+    if (!SEARCH_EMAIL.test(email))
+        return 'Invalid email address.';
+    return { email };
+}
