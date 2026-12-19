@@ -65,6 +65,10 @@
     "./idempotency": {
       "types": "./src/idempotency.ts",
       "default": "./dist/idempotency.js"
+    },
+    "./features": {
+      "types": "./src/features.ts",
+      "default": "./dist/features.js"
     }
   },
   "peerDependencies": {
